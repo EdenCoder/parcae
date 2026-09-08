@@ -2293,11 +2293,19 @@ export class BackendAdapter implements ModelAdapter {
     ids: readonly string[],
     field: string,
     amount: number,
+    minimum?: number,
   ): Promise<void> {
     if (amount === 0 || ids.length === 0) return;
     const table = tableName(modelClass);
     await this._withTransaction(async () => {
-      await this.write(table).whereIn("id", ids).increment(field, amount);
+      const query = this.write(table).whereIn("id", ids);
+      if (minimum === undefined) {
+        await query.increment(field, amount);
+      } else {
+        await query.update({
+          [field]: this.write.raw("GREATEST(?? + ?, ?)", [field, amount, minimum]),
+        });
+      }
     });
   }
 
