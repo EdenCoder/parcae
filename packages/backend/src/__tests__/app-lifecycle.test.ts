@@ -151,6 +151,9 @@ import {
   resyncQueries,
 } from "../app";
 import type { AuthSession } from "../auth";
+import { Model } from "@parcae/model";
+import { QuerySubscriptionManager } from "../services/subscriptions";
+import { log } from "../logger";
 import { getPubSub, getQueue } from "../services/context";
 import { rowVersion } from "@parcae/model";
 
@@ -194,6 +197,95 @@ describe("application lifecycle", () => {
     await expect(createApp({ models: [] }).start()).rejects.toThrow(
       "app startup is one-shot",
     );
+  });
+
+  it("decodes socket URL queries like HTTP while preserving structured GET data", async () => {
+    const useAdapter = vi.spyOn(Model, "use").mockImplementation(() => {});
+    const app = createApp({ models: [] });
+    try {
+      await app.start({ port: 4000 });
+      const server = mocks.servers[0]!;
+      const handlers = new Map<string, (...args: unknown[]) => unknown>();
+      const socket = {
+        id: "socket-query",
+        handshake: { headers: {} },
+        rooms: new Set(["socket-query"]),
+        on: (event: string, handler: (...args: unknown[]) => unknown) =>
+          handlers.set(event, handler),
+        emit: vi.fn(),
+      };
+      server.io.on.mock.calls.find(
+        ([event]: [string]) => event === "connection",
+      )![1](socket);
+      await handlers.get("hello")!({ token: null });
+      const structured = {
+        __query: [{ method: "where", args: [{ active: true }] }],
+      };
+      const path =
+        "/v1/performers/search?q=golden+hair&literal=golden%2Bhair&value=a=b?c&encoded=a%3Db&tag=one&tag=two";
+      await handlers.get("call")!("request", "GET", path, structured);
+
+      expect(server.polka.handler).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: path,
+          query: {
+            q: "golden hair",
+            literal: "golden+hair",
+            value: "a=b?c",
+            encoded: "a=b",
+            tag: ["one", "two"],
+            ...structured,
+          },
+          _parsedUrl: {
+            pathname: "/v1/performers/search",
+            query: path.slice(path.indexOf("?") + 1),
+            _raw: path,
+          },
+        }),
+        expect.anything(),
+      );
+    } finally {
+      await app.stop();
+      useAdapter.mockRestore();
+    }
+  });
+
+  it("notifies committed model changes and reconnects without letting application errors interrupt subscriptions", async () => {
+    class CatalogRecord extends Model {
+      static type = "catalogRecord";
+    }
+    const useAdapter = vi.spyOn(Model, "use").mockImplementation(() => {});
+    const dispatch = vi.spyOn(QuerySubscriptionManager.prototype, "onModelChange");
+    const reconnect = vi.spyOn(QuerySubscriptionManager.prototype, "refreshAll");
+    const warnings = vi.spyOn(log, "warn").mockImplementation(() => {});
+    const onModelChange = vi.fn((modelType: string | null) => {
+      if (modelType === null) expect(reconnect).toHaveBeenCalledOnce();
+      else expect(dispatch).toHaveBeenCalled();
+      throw new Error("application listener failed");
+    });
+    const app = createApp({ models: [CatalogRecord], onModelChange });
+    try {
+      await app.start({ port: 4000 });
+      const bus = mocks.buses[0]!;
+      const changed = bus.on.mock.calls[0]![0] as (change: {
+        table: string; op: string; id: string; changedFields: string[];
+      }) => void;
+      const change = { table: "catalogRecords", op: "insert", id: "record", changedFields: [] };
+      expect(() => changed(change)).not.toThrow();
+      expect(() => changed({ ...change, op: "delete" })).not.toThrow();
+      changed({ ...change, table: "unregistered" });
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(dispatch).toHaveBeenCalledWith("catalogRecord", change);
+      expect(() => bus.onReconnect.mock.calls[0]![0]()).not.toThrow();
+      expect(onModelChange.mock.calls).toEqual([["catalogRecord"], ["catalogRecord"], [null]]);
+      expect(warnings).toHaveBeenCalledTimes(3);
+    } finally {
+      await app.stop();
+      useAdapter.mockRestore();
+      dispatch.mockRestore();
+      reconnect.mockRestore();
+      warnings.mockRestore();
+    }
   });
 
   it("mounts auth at the exact base path and its wildcard once each", () => {

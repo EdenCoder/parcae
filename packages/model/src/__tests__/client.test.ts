@@ -135,3 +135,24 @@ describe("FrontendAdapter findById errors", () => {
     await expect(adapter.findById(Post, "p1")).rejects.toBe(failure);
   });
 });
+
+describe("lazy query transport options", () => {
+  it("preserves subscription and refresh options through fluent steps without changing siblings", async () => {
+    const get = vi.fn(async () => ({ posts: [] }));
+    const BoundPost = Post.bind(new FrontendAdapter(createTransport({ get })));
+    const query = BoundPost.where({ owner: "owner-1" });
+    await query.withSubscribe!(false).withForceRefresh!().orderBy("id", "asc").limit(2).find();
+    expect(get).toHaveBeenLastCalledWith("/posts", {
+      __query: [
+        { method: "where", args: [{ owner: "owner-1" }] },
+        { method: "orderBy", args: ["id", "asc"] },
+        { method: "limit", args: [2] },
+      ],
+      __subscribe: false,
+      __forceRefresh: true,
+    });
+    await query.find();
+    expect(get.mock.calls.at(-1)?.[1]).not.toHaveProperty("__subscribe");
+    expect(get.mock.calls.at(-1)?.[1]).not.toHaveProperty("__forceRefresh");
+  });
+});

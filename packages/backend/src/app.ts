@@ -9,6 +9,7 @@
 
 import { resolve, join } from "node:path";
 import { readdirSync, existsSync } from "node:fs";
+import { parse as parseQuery } from "node:querystring";
 import pluralize from "pluralize";
 import { createSocketFakeRes } from "./socket-fake-res";
 import { SocketSessionReconciler } from "./socket-session-reconciler";
@@ -164,6 +165,8 @@ export interface AppConfig {
    * Integer >= 1; defaults to 10,000. See queryFromClient's doc.
    */
   maxClientQueryLimit?: number;
+  /** Post-commit model invalidation; null means the change bus reconnected. */
+  onModelChange?: (modelType: string | null) => void;
 }
 
 export interface ParcaeApp {
@@ -946,12 +949,23 @@ export function createApp(config: AppConfig): ParcaeApp {
             : {}),
         });
         resources.changeBus = changeBus;
+        const notifyModelChange = (modelType: string | null) => {
+          try {
+            config.onModelChange?.(modelType);
+          } catch (err) {
+            log.warn(`onModelChange callback failed: ${String(err)}`);
+          }
+        };
         changeBus.on((change) => {
           const modelType = modelTypeByTable.get(change.table);
           if (!modelType) return;
           subscriptions.onModelChange(modelType, change);
+          notifyModelChange(modelType);
         });
-        changeBus.onReconnect(() => subscriptions.refreshAll());
+        changeBus.onReconnect(() => {
+          subscriptions.refreshAll();
+          notifyModelChange(null);
+        });
         await changeBus.start();
         log.info("Postgres change bus started");
       }
@@ -1394,18 +1408,8 @@ export function createApp(config: AppConfig): ParcaeApp {
               isSessionCurrent,
             );
             try {
-              // Parse query string from path
-              const [pathname, qs] = path.split("?");
-              const query: Record<string, any> = {};
-              if (qs) {
-                for (const pair of qs.split("&")) {
-                  const [k, v] = pair.split("=");
-                  if (k)
-                    query[decodeURIComponent(k)] = v
-                      ? decodeURIComponent(v)
-                      : "";
-                }
-              }
+              const parsedUrl = new URL(path, "http://localhost");
+              const query = parseQuery(parsedUrl.search.slice(1));
 
               // Merge URL query params with socket data for GET requests
               const mergedQuery =
@@ -1431,7 +1435,11 @@ export function createApp(config: AppConfig): ParcaeApp {
                 session: sessionSnapshot.session,
                 _socketRpc: true, // marker: skip auth middleware resolution
                 _socketId: socket.id,
-                _parsedUrl: { pathname, query: qs || "", _raw: path },
+                _parsedUrl: {
+                  pathname: parsedUrl.pathname,
+                  query: parsedUrl.search.slice(1),
+                  _raw: path,
+                },
               };
 
               // Run through Polka's full handler (includes middleware, auth, auto-CRUD, custom routes)
