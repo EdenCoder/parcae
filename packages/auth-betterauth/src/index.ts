@@ -26,6 +26,7 @@ import { createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { parseState } from "better-auth/oauth2";
 import { bearer } from "better-auth/plugins/bearer";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
+import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
 import pg from "pg";
 import type { Pool } from "pg";
@@ -89,6 +90,13 @@ export interface BetterAuthConfig {
    * the provider refuses returns to the page that began it.
    */
   oauth?: GenericOAuthConfig[];
+  /**
+   * Device sign-in (RFC 8628) through Better Auth's device authorization
+   * plugin, for a client with no browser of its own, such as a command-line
+   * program. The client shows a code; a signed-in person approves it on the
+   * page at `verificationUri`, and the client gets a session of its own.
+   */
+  device?: { verificationUri: string };
   /**
    * Explicit allowlists for custom User fields. Inferred fields are private
    * to Better Auth by default: they cannot be written through auth endpoints
@@ -370,6 +378,14 @@ export function betterAuth(config: BetterAuthConfig = {}): BetterAuthAdapter {
         plugins: [
           bearer(),
           ...(config.oauth?.length ? [genericOAuth({ config: config.oauth })] : []),
+          ...(config.device
+            ? [
+                deviceAuthorization({
+                  ...config.device,
+                  schema: { deviceCode: { modelName: "deviceCodes" } },
+                }),
+              ]
+            : []),
         ],
 
         // Use Parcae's ID generator for consistency
