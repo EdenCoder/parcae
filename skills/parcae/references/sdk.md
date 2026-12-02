@@ -350,6 +350,14 @@ at 10,000 as a safety net).
 7. On reconnect the Provider calls the batched `resync` RPC to restore subscriptions for
    all live entries in one round trip.
 8. Failed fetches retry up to 3 times with backoff (`[1s, 3s, 10s]`).
+9. **A changed step is a new query.** A `whereIn` list that gains one id is a new cache
+   entry: every row is fetched again and comes as a new object. For a list of values that
+   moves, use `useRows(from, values, column = "id")`. `from` is a model or a chain
+   (`File`, `Step.select("id", "status")`, `File.where("role", "first")`). It returns
+   `items` (in `id` order), `loading` and `version`. The list keeps its rows while the values
+   move: a value that no earlier read holds is fetched in a read of its own, which is an
+   ordinary cache entry with its own subscription. `loading` is true until every wanted
+   value has an answer.
 
 **Skip / conditional:** pass `null`/`undefined` to skip:
 `useQuery(userId ? Post.where({ user: userId }) : null)`.

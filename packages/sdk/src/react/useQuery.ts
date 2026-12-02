@@ -11,9 +11,12 @@ import {
   SYM_SERVER_MERGE,
   SYM_SERVER_PATCH,
   SYM_VERSION,
+  type ModelConstructor,
   type PatchOp,
+  type QueryChain as ModelChain,
+  type WithRefs,
 } from "@parcae/model";
-import { computed, effect, signal, type ReadonlySignal, type Signal } from "@preact/signals-core";
+import { batch, computed, effect, signal, type ReadonlySignal, type Signal } from "@preact/signals-core";
 import { useEffect, useMemo, useRef } from "react";
 import type { ParcaeClient } from "../client";
 import { log } from "../log";
@@ -1161,20 +1164,23 @@ function registerPoll(entry: CacheEntry, pollMs: number): () => void {
   };
 }
 
+/** Counts once for any row's change, a merge or a local write, and for any membership move. */
+function versionOf(items: ReadonlySignal<readonly object[]>): ReadonlySignal<number> {
+  let count = 0;
+  return computed(() => {
+    for (const row of items.value) void revision(row).value;
+    return ++count;
+  });
+}
+
 function liveOf(entry: CacheEntry): Live<any> {
   if (entry.live) return entry.live;
   const { state } = entry;
   const items = computed(() => state.value.items);
-  // Any row's change, a merge or a local write, and any membership move count once.
-  let count = 0;
-  const version = computed(() => {
-    for (const row of items.value) void revision(row).value;
-    return ++count;
-  });
   entry.live = {
     state,
     items,
-    version,
+    version: versionOf(items),
     loading: computed(() => state.value.loading),
     refetch: () => {
       if (!entry.chain || !isLive(entry)) return;
@@ -1238,6 +1244,33 @@ function idleLive(loading: boolean): Live<any> {
 const PENDING = idleLive(true);
 const IDLE = idleLive(false);
 
+/** Start an entry's first read, unless a fetch, a retry or a resync already works on it. */
+function begin(
+  key: string,
+  entry: CacheEntry,
+  chain: QueryChain<any>,
+  client: ParcaeClient,
+): void {
+  entry.retryCount = 0;
+  if (entry.retryTimer) {
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
+  }
+
+  // Refetch an empty entry unless something is already working on it.
+  // Keying off `loading`/`error` instead stranded the entry: a resync
+  // that superseded an in-flight fetch leaves `loading` true with
+  // nothing scheduled, and a mount that trusts that flag issues no
+  // request, so the screen pulses a skeleton for the life of the
+  // process. Ownership is what the guard has to test, not appearance.
+  const idle = !entry.fetchPromise && !entry.retryTimer && !entry.resyncPending;
+  if (!entry.chain) {
+    void doFetch(key, entry, chain, client);
+  } else if (!entry.loaded && idle) {
+    void doFetch(key, entry, chain, client);
+  }
+}
+
 /**
  * The live query of `chain`, as signals. The mount holds the cache entry and starts its fetch;
  * readers read the signals in render (`useSignals`) or in `computed`s, so a row write wakes only
@@ -1280,25 +1313,7 @@ export function useLive<T>(
     const currentChain = chainRef.current;
     if (!currentChain) return;
 
-    const entry = getOrCreate(client, key, subscribe);
-    entry.retryCount = 0;
-    if (entry.retryTimer) {
-      clearTimeout(entry.retryTimer);
-      entry.retryTimer = null;
-    }
-
-    // Refetch an empty entry unless something is already working on it.
-    // Keying off `loading`/`error` instead stranded the entry: a resync
-    // that superseded an in-flight fetch leaves `loading` true with
-    // nothing scheduled, and a mount that trusts that flag issues no
-    // request, so the screen pulses a skeleton for the life of the
-    // process. Ownership is what the guard has to test, not appearance.
-    const idle = !entry.fetchPromise && !entry.retryTimer && !entry.resyncPending;
-    if (!entry.chain) {
-      void doFetch(key, entry, currentChain, client);
-    } else if (!entry.loaded && idle) {
-      void doFetch(key, entry, currentChain, client);
-    }
+    begin(key, getOrCreate(client, key, subscribe), currentChain, client);
   }, [client, key, subscribe]);
 
   // A render reads its entry before the mount holds it; an entry no mount claims is collected.
@@ -1363,6 +1378,115 @@ export function useQuery<T>(
     }),
     [live, state],
   );
+}
+
+// ── Rows by value ──────────────────────────────────────────────────────────
+
+/** A list of rows as signals. */
+export type Rows<T> = Pick<Live<T>, "items" | "loading" | "version">;
+
+/** One read of some of the values: an ordinary cache entry, with its own subscription. */
+interface Part {
+  values: ReadonlySet<string>;
+  entry: CacheEntry;
+}
+
+/**
+ * The reads behind one `useRows`. A read stays while the list wants any of its values, so its
+ * rows keep their identity; the values no read holds get one read of their own.
+ */
+function rowsStore(column: string) {
+  const wanted = signal<ReadonlySet<string>>(new Set());
+  const parts = signal<readonly Part[]>([]);
+  // In `id` order, so the list does not show which read a row came from.
+  const items = computed(() =>
+    parts.value
+      .flatMap((part) =>
+        liveOf(part.entry).items.value.filter((row) => wanted.value.has(row[column])))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+  );
+  // A wanted value is loading until a read that holds it has its answer.
+  const loading = computed(() => {
+    const answered = new Set(
+      parts.value.flatMap((part) =>
+        liveOf(part.entry).loading.value ? [] : [...part.values]),
+    );
+    for (const value of wanted.value) if (!answered.has(value)) return true;
+    return false;
+  });
+  const live: Rows<any> = { items, loading, version: versionOf(items) };
+  /** Move the list to `values`; with no `open`, it reads nothing new. */
+  const ask = (values: readonly string[], open?: (values: string[]) => CacheEntry) => {
+    const next = new Set(values);
+    const kept = parts.peek().filter((part) => [...part.values].some((value) => next.has(value)));
+    const held = new Set(kept.flatMap((part) => [...part.values]));
+    const missing = open ? [...next].filter((value) => !held.has(value)).sort() : [];
+    for (const part of parts.peek()) if (!kept.includes(part)) release(part.entry);
+    batch(() => {
+      wanted.value = next;
+      parts.value = missing.length
+        ? [...kept, { values: new Set(missing), entry: open!(missing) }]
+        : kept;
+    });
+  };
+  return { live, ask };
+}
+
+/**
+ * The rows of `from` whose `column` is one of `values`, as one live list in `id` order. The list
+ * keeps its rows while the values move: a value that no earlier read holds is fetched in a read
+ * of its own, so a list that gains one id asks for one row. `from` is a model, or a chain that
+ * narrows it or selects its fields; `column` holds plain values.
+ */
+export function useRows<M extends Model>(
+  from: ModelConstructor<M> | null | undefined,
+  values: readonly string[],
+  column?: string,
+): Rows<WithRefs<M>>;
+export function useRows<T>(
+  from: ModelChain<T> | null | undefined,
+  values: readonly string[],
+  column?: string,
+): Rows<T>;
+export function useRows(
+  given: ModelConstructor | ModelChain<any> | null | undefined,
+  values: readonly string[],
+  column = "id",
+): Rows<any> {
+  // A model class and a chain both start a read with `whereIn`.
+  const from = given as Pick<ModelChain<any>, "whereIn"> | null | undefined;
+  const client = useParcae();
+  const { status, userId } = useSession();
+  // The source with no values names the list: these fields of this model, for this session.
+  const named = from?.whereIn(column, []) as QueryChain<any> | undefined;
+  const name = buildKey(named?.__modelType, userId, named?.__steps);
+  const store = useMemo(() => rowsStore(column), [client, name, column]);
+  const source = useRef(from);
+  source.current = from;
+  const asked = JSON.stringify(values);
+
+  useEffect(() => {
+    const from = source.current;
+    const reads = !!from && (status === "anonymous" || status === "authenticated");
+    // An unresolved session reads nothing yet, and its list is loading.
+    store.ask(
+      reads || status === "pending" ? (JSON.parse(asked) as string[]) : [],
+      reads
+        ? (missing) => {
+            const chain = from.whereIn(column, missing).orderBy("id").clearLimit() as QueryChain<any>;
+            const key = buildKey(chain.__modelType, userId, chain.__steps)!;
+            const entry = getOrCreate(client, key);
+            hold(entry);
+            begin(key, entry, chain, client);
+            return entry;
+          }
+        : undefined,
+    );
+  }, [store, client, userId, status, column, asked]);
+
+  useEffect(() => () => store.ask([]), [store]);
+
+  return store.live;
 }
 
 // ── prefetch ───────────────────────────────────────────────────────────────
@@ -1466,6 +1590,9 @@ export const __test = {
   },
   getEntry(client: ParcaeClient, key: string): CacheEntry | undefined {
     return caches.get(client)?.get(key);
+  },
+  entries(client: ParcaeClient): CacheEntry[] {
+    return [...(caches.get(client)?.values() ?? [])];
   },
   buildKey(
     modelType: string,
