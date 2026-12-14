@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => {
   let listenError: Error | null = null;
 
   const knex = vi.fn(() => {
-    const db = { destroy: vi.fn(async () => {}) };
+    const db = { on: vi.fn(), destroy: vi.fn(async () => {}) };
     dbs.push(db);
     return db;
   });

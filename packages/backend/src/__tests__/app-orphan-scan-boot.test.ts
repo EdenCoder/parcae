@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => {
   const servers: any[] = [];
 
   const knex = vi.fn(() => {
-    const db = { destroy: vi.fn(async () => {}) };
+    const db = { on: vi.fn(), destroy: vi.fn(async () => {}) };
     dbs.push(db);
     return db;
   });

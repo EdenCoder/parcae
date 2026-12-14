@@ -160,9 +160,7 @@ describePostgres("ensureMetaTable", () => {
     expect(row.rowsAffected).toBe(5);
   });
 
-  it("does not throw when called concurrently (CREATE TABLE IF NOT EXISTS)", async () => {
-    // Two replicas can race this at boot. The CREATE TABLE IF NOT EXISTS +
-    // ensureColumn wrappers must tolerate duplicate-table / duplicate-column.
+  it("initializes one table when replicas start together", async () => {
     await expect(
       Promise.all([
         ensureMetaTable(db),

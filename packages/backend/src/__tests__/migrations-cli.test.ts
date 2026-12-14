@@ -349,6 +349,10 @@ describePostgres("lifecycle: status / list / latest / plan", () => {
 
 // ─── migrate:baseline ───────────────────────────────────────────────────────
 
+it("migrate:baseline requires a name", async () => {
+  await expect(runBaseline([], {})).rejects.toThrow(/Usage/);
+});
+
 describePostgres("migrate:baseline", () => {
   let dbPath: string;
   let dir: string;
@@ -425,10 +429,6 @@ describePostgres("migrate:baseline", () => {
     await expect(runBaseline(["nonexistent"], {}, rt)).rejects.toThrow(
       /no migration named/,
     );
-  });
-
-  it("requires a name", async () => {
-    await expect(runBaseline([], {})).rejects.toThrow(/Usage/);
   });
 
   it("baselined migrations don't re-run on migrate:latest", async () => {

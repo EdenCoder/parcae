@@ -44,19 +44,13 @@ export interface MigrationMetaRow {
   appliedAt: string; // ISO 8601
 }
 
-/**
- * Create the meta table if it doesn't exist. Idempotent and race-safe —
- * `CREATE TABLE IF NOT EXISTS` is atomic in Postgres, so two
- * replicas booting simultaneously won't collide. Same treatment for the
- * additive column upgrades: the `hasColumn` → `alterTable` sequence is
- * wrapped in try/catch so the second caller's "duplicate column" is tolerated.
- *
- * Applies additive column upgrades for older DBs that already have the
- * table but predate newer columns (`writes`, `rowsAffected`). Existing rows
- * get `0` defaults for both — correct for "applied, effect unknown".
- */
+/** Concurrent CREATE TABLE IF NOT EXISTS statements can race in PostgreSQL's type catalog. */
 export async function ensureMetaTable(db: Knex): Promise<void> {
-  await db.raw(`
+  await db.transaction(async (trx) => {
+    await trx.raw("select pg_advisory_xact_lock(hashtext(current_schema()), hashtext(?))", [
+      META_TABLE,
+    ]);
+    await trx.raw(`
       CREATE TABLE IF NOT EXISTS "${META_TABLE}" (
         "name"         VARCHAR(512) PRIMARY KEY,
         "checksum"     VARCHAR(64)  NOT NULL,
@@ -69,34 +63,14 @@ export async function ensureMetaTable(db: Knex): Promise<void> {
       )
     `);
 
-  // Additive upgrade — add newer columns to an existing meta table. The
-  // try/catch tolerates the "duplicate column" a racing second caller hits
-  // when its `hasColumn` was false at check-time but true at alter-time.
-  await ensureColumn(db, "writes", async () => {
-    await db.schema.alterTable(META_TABLE, (t) => {
-      t.integer("writes").notNullable().defaultTo(0);
-    });
+    const columns = await trx(META_TABLE).columnInfo();
+    for (const name of ["writes", "rowsAffected"]) {
+      if (columns[name]) continue;
+      await trx.schema.alterTable(META_TABLE, (table) => {
+        table.integer(name).notNullable().defaultTo(0);
+      });
+    }
   });
-  await ensureColumn(db, "rowsAffected", async () => {
-    await db.schema.alterTable(META_TABLE, (t) => {
-      t.integer("rowsAffected").notNullable().defaultTo(0);
-    });
-  });
-}
-
-async function ensureColumn(
-  db: Knex,
-  column: string,
-  add: () => Promise<void>,
-): Promise<void> {
-  if (await db.schema.hasColumn(META_TABLE, column)) return;
-  try {
-    await add();
-  } catch (err) {
-    // Another replica won the race and added the column first. Re-check —
-    // if the column really exists now, swallow; otherwise, rethrow.
-    if (!(await db.schema.hasColumn(META_TABLE, column))) throw err;
-  }
 }
 
 /**
