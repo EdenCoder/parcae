@@ -48,7 +48,7 @@ import {
   runQueryStatic,
 } from "../services/query-subscription";
 import { projectForWire } from "../services/hydrate-expansions";
-import type { BackendAdapter } from "./model";
+import { publicColumns, type BackendAdapter } from "./model";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -240,19 +240,15 @@ async function findByIdOrTmp(
   scopeResult: any,
   mutation?: { action: HookAction; data?: Record<string, any> },
 ): Promise<RouteModelRow | null> {
-  const byId = adapter
-    .query(ModelClass)
-    .select("*")
-    .where("id", paramId)
-    .where(scopeResult);
-  let item = await byId.first();
-  if (!item) {
-    const byTmp = adapter
-      .query(ModelClass)
-      .select("*")
-      .where("tmp", paramId)
-      .where(scopeResult);
-    item = await byTmp.first();
+  const columns = mutation ? ["*"] : publicColumns(adapter.read, ModelClass);
+  let item = null;
+  for (const field of ["id", "tmp"]) {
+    item = await adapter.query(ModelClass)
+      .select(...columns)
+      .where(field, paramId)
+      .where(scopeResult)
+      .first();
+    if (item) break;
   }
   if (item && mutation) {
     await adapter.runHooks(item, mutation.action, "lock", { data: mutation.data });

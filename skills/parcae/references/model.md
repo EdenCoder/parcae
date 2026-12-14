@@ -23,7 +23,8 @@ class Post extends Model {
   static searchFields?: string[]; // PLAIN-TEXT columns only (see gotcha)
   static managed: boolean = true; // false = skip DDL migration (externally managed tables)
   static readonly readonlyFields: readonly string[] = []; // stripped from POST/PUT/PATCH bodies
-  static readonly privateFields: readonly string[] = []; // stripped by default sanitize()
+  static readonly privateFields: readonly string[] = [];
+  static readonly publicJson?: Readonly<Record<string, readonly string[]>>;
   static __schema?: SchemaDefinition; // @internal, resolved at startup
 }
 ```
@@ -101,12 +102,13 @@ const url = project.get<string>("blocks.abc.image.url"); // undefined if any seg
 ```typescript
 await post.remove();                  // delete; emits "removed"
 await post.refresh();                 // re-fetch via findById, merge via SYM_SERVER_MERGE
-const safe = await post.sanitize(user); // projection safe to return from routes (honours privateFields)
-const raw = post.toJSON();            // internal projection — IGNORES privateFields; do NOT return from routes
+const safe = await post.sanitize(user);
+const raw = post.toJSON(); // Internal data. Never expose directly to clients.
 ```
 
-- `sanitize(user?)` — default projects every column except `static privateFields`, and injects `type`. The auto-CRUD GET routes call it on every row. Override for self-vs-other projections. `user` is passed but ignored by the default.
-- `toJSON()` — same shape but does NOT honour `privateFields`; used internally (subscription deltas, hook payloads, snapshot source). Never expose directly to clients.
+- Client SQL reads omit `privateFields`. For each JSON object in `publicJson`, PostgreSQL returns only the named top-level keys. For example, `static publicJson = { info: ["title"] }` exposes only `info.title` within `info`.
+- `sanitize(user?)` applies the same rules to a full record. Call `super.sanitize(user)` before further filtering by user. Use `scope.fields` to restrict predicates.
+- Server queries read full records by default. A controller can select the public columns with `Post.select(...publicColumns(db, Post))` from `@parcae/backend`. Call `sanitize()` before returning each record.
 
 ## Building Patch Ops
 

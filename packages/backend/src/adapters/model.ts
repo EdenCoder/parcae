@@ -108,12 +108,9 @@ interface BulkIntrospection {
  * boot. Reverting search is an explicit migration operation; we don't
  * destroy them as a side-effect of a code change.
  */
+const ROW_COLUMNS = ["id", "createdAt", "updatedAt", "tmp", "data"];
 const PARCAE_OWNED_COLUMNS: ReadonlySet<string> = new Set([
-  "id",
-  "createdAt",
-  "updatedAt",
-  "tmp",
-  "data",
+  ...ROW_COLUMNS,
   "_search",
   "_embedding",
 ]);
@@ -133,6 +130,37 @@ const MAX_INSERT_BINDINGS = 65_535;
 
 function tableName(modelClass: ModelConstructor): string {
   return pluralize(modelClass.type);
+}
+
+/** Preserve missing keys, explicit JSON nulls and empty objects. */
+export function jsonKeys(db: BackendServices["read"], field: string, keys: readonly string[]) {
+  return db.raw(
+    `case when jsonb_typeof(??) = 'object' then coalesce(
+      (select jsonb_object_agg(key, value) from jsonb_each(??) where key = any(?::text[])),
+      '{}'::jsonb
+    ) end as ??`,
+    [field, field, keys, field],
+  );
+}
+
+/** Use the model's wire projection for a trusted server query or validated client columns. */
+export function publicColumns(
+  db: BackendServices["read"],
+  model: ModelConstructor,
+  columns: readonly string[] = [],
+) {
+  const { privateFields, publicJson } = model;
+  if (!privateFields?.length && !publicJson) return columns.length ? columns : ["*"];
+
+  const all = !columns.length || columns.includes("*");
+  const system = model.managed === false ? ["id"] : ROW_COLUMNS;
+  const fields = new Set(all ? [...system, ...Object.keys(model.__schema ?? {})] : columns);
+  for (const field of privateFields ?? []) fields.delete(field);
+  if (!fields.size) return ["id"];
+  return [...fields].map((field) => {
+    const keys = publicJson?.[field];
+    return Array.isArray(keys) ? jsonKeys(db, field, keys) : field;
+  });
 }
 
 function parsePatchPath(path: string): string[] {
@@ -652,9 +680,7 @@ export class BackendAdapter implements ModelAdapter {
 
     return knexQuery
       .whereRaw(`(${whereExpr})`, whereBindings)
-      .select(
-        this.write.raw(`${qt}.*, (${rankExpr}) AS _rank`, rankBindings),
-      )
+      .select(this.write.raw(`(${rankExpr}) AS _rank`, rankBindings))
       .clearOrder()
       .orderByRaw("_rank DESC");
   }
@@ -860,22 +886,7 @@ export class BackendAdapter implements ModelAdapter {
   async batchFindByType(
     type: string,
     ids: string[],
-  ): Promise<Map<string, any>> {
-    return this._batchFindByType(this.read, type, ids);
-  }
-
-  /** @internal Primary-backed ref hydration for subscription caches. */
-  async batchFindByTypeOnWrite(
-    type: string,
-    ids: string[],
-  ): Promise<Map<string, any>> {
-    return this._batchFindByType(this.write, type, ids);
-  }
-
-  private async _batchFindByType(
-    db: any,
-    type: string,
-    ids: string[],
+    source: "server" | "client" | "subscription" = "server",
   ): Promise<Map<string, any>> {
     const result = new Map<string, any>();
     if (ids.length === 0) return result;
@@ -884,8 +895,9 @@ export class BackendAdapter implements ModelAdapter {
     if (!modelClass) return result;
 
     const uniqueIds = Array.from(new Set(ids));
+    const db = source === "subscription" ? this.write : this.read;
     const rows = await db(tableName(modelClass))
-      .select("*")
+      .select(...(source === "server" ? ["*"] : publicColumns(db, modelClass)))
       .whereIn("id", uniqueIds);
     for (const row of rows ?? []) {
       const hydrated = hydrate(modelClass, this, row);
@@ -1150,9 +1162,7 @@ export class BackendAdapter implements ModelAdapter {
       ...Object.keys(schema),
     ]);
 
-    // Kept separate from `validColumns`, which also gates `select` —
-    // projecting a withheld column must still work, since `sanitize()`
-    // strips it on the way out anyway.
+    // A field policy restricts predicates. The model determines the public columns.
     const policy = fieldPolicyFor(modelClass, ctx);
 
     // Start with scope — always first, never overridable.
@@ -1173,6 +1183,8 @@ export class BackendAdapter implements ModelAdapter {
       );
     }
 
+    const publicSelection: string[] | null =
+      modelClass.privateFields?.length || modelClass.publicJson ? [] : null;
     let hasLimit = false;
 
     const predicates: Array<{ step: QueryStep; args: any[] }> = [];
@@ -1237,7 +1249,7 @@ export class BackendAdapter implements ModelAdapter {
       if (step.method === "search") {
         const term = typeof step.args[0] === "string" ? step.args[0] : "";
         if (term.trim()) {
-          chain = (chain as any).search(term);
+          chain = (chain as any).search(term, !publicSelection);
         }
         continue;
       }
@@ -1252,6 +1264,11 @@ export class BackendAdapter implements ModelAdapter {
 
       // Skip empty where({}) — sanitizer returns [] to signal "no-op"
       if (args.length === 0 && step.method !== "limit") continue;
+
+      if (publicSelection && step.method === "select") {
+        publicSelection.push(...args);
+        continue;
+      }
 
       // Sanitize limit — coerce to a positive integer, fall back to
       // DEFAULT_LIMIT on parse failure, clamp to the ceiling. Applies
@@ -1286,7 +1303,9 @@ export class BackendAdapter implements ModelAdapter {
       chain = chain.limit(BackendAdapter.DEFAULT_LIMIT);
     }
 
-    return chain;
+    return publicSelection
+      ? chain.select(...publicColumns(this.read, modelClass, publicSelection))
+      : chain;
   }
 
   /**
@@ -1405,14 +1424,15 @@ export class BackendAdapter implements ModelAdapter {
 
     // select: validate all column names
     if (step.method === "select") {
-      const cols = Array.isArray(args[0]) ? args[0] : args;
+      const cols = args.flat();
       for (const col of cols) {
-        if (typeof col === "string" && col !== "*" && !validColumns.has(col)) {
+        if (typeof col !== "string" || (col !== "*" && !validColumns.has(col))) {
           throw new ClientError(
             `Invalid column "${col}" on model "${modelType}"`,
           );
         }
       }
+      return cols;
     }
 
     return args;
@@ -1622,13 +1642,14 @@ export class BackendAdapter implements ModelAdapter {
     }
 
     // search() — applies hybrid full-text + fuzzy search SQL
-    chain.search = (term: string) => {
+    chain.search = (term: string, selectAll = true) => {
       const searchFields = modelClass.searchFields as
         | string[]
         | undefined;
       if (!searchFields?.length || !term.trim()) {
         return this._buildQuery(modelClass, knexQuery, expand);
       }
+      if (selectAll) knexQuery.select("*");
       const modified = this._applySearch(knexQuery, term, modelClass);
       return this._buildQuery(modelClass, modified, expand);
     };
@@ -2685,8 +2706,7 @@ export class BackendAdapter implements ModelAdapter {
 
         for (const [key, colDef] of Object.entries(schema)) {
           if (existingColumns.includes(key)) continue;
-          if (["createdAt", "updatedAt", "data", "id", "tmp"].includes(key))
-            continue;
+          if (ROW_COLUMNS.includes(key)) continue;
 
           const resolved = resolveColType(colDef);
           switch (resolved) {

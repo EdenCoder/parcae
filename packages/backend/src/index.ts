@@ -21,7 +21,7 @@ export type { Config, RuntimeFlags } from "./config";
 export { createServer_ } from "./server";
 
 // Adapters
-export { BackendAdapter } from "./adapters/model";
+export { BackendAdapter, jsonKeys, publicColumns } from "./adapters/model";
 export type { BackendServices } from "./adapters/model";
 export { registerModelRoutes } from "./adapters/routes";
 

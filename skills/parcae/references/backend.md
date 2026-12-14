@@ -241,7 +241,7 @@ Auto-CRUD routes register at **priority 200** (`AUTO_CRUD_PRIORITY`); user route
 - **System fields** `id`, `createdAt`, `updatedAt`, `type` plus the model's `static readonlyFields` are stripped from POST/PUT bodies before mass-assignment (`stripReadonly`).
 - **PATCH** rejects the whole batch with **403** if any op's top-level column (first path segment) is system/readonly — fail loud rather than silently drop ops.
 - **Scope-create overrides merge last** (`{ ...strippedBody, ...scopeData }`), so a request body can't override ownership fields the scope injects (e.g. `user: ctx.user.id`).
-- Responses go through the model's `sanitize()` (which honours `static privateFields`).
+- Writes load full records. The default `sanitize()` applies `privateFields` and `publicJson` to each response.
 - `:id` lookups fall back to the `tmp` column (optimistic-create reconciliation), with the scope predicate applied to both lookups so `tmp` can't bypass access control.
 
 ### Scope Functions
