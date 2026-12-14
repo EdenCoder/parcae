@@ -9,7 +9,7 @@
 import type { ParcaeClient } from "@parcae/sdk";
 import { patched, holdings, heldInOrder, type PatchOp, type QueryStep } from "@parcae/model";
 
-import { fieldsOf, drawnRow, storedRow, sharesRecords, STORAGE_FORMAT, type ServerRow, type StoredList, type RowStorage, type AnsweredRow } from "./rows";
+import { canDraw, fieldsOf, drawnRow, storedRow, sharesRecords, STORAGE_FORMAT, type ServerRow, type StoredList, type RowStorage, type AnsweredRow } from "./rows";
 import type { LiveStatus } from "./live-query";
 
 /** A read as a page asks for it: plain data. */
@@ -24,8 +24,15 @@ export interface ReadRequest {
   ids       : readonly string[];
 }
 
+/** Server rows for this read, before model defaults or local changes. */
+export interface InitialRows {
+  user: string;
+  rows: readonly ServerRow[];
+}
+
 /** A store's side of a read it retains. */
 export interface ReadView {
+  initial?: InitialRows;
   changed(read: Read): void;
   /** Whether an answer goes to storage; asked only while this store retains the read. */
   keeps?(rows: readonly ServerRow[]): boolean;
@@ -57,8 +64,8 @@ interface Entry extends Read {
   inflight   : boolean;
   /** The next ask sends no `have`: the last answer named a row neither side had. */
   whole      : boolean;
-  /** The account storage kept the drawn rows for, until the server answers. */
-  storedUser : string | null;
+  /** The account that supplied the drawn rows, until the server answers. */
+  drawnUser  : string | null;
   /** The versions the drawn rows hold for this read's fields, until the server answers. */
   held       : Record<string, string> | null;
   storageRead: boolean;
@@ -82,8 +89,6 @@ const reads = new Map<string, Entry>();
 
 /** Whether the session has settled, so reads may ask the server. */
 let ready = false;
-/** The account the settled session reads as; null while it settles or reads anonymously. */
-let readAs: string | null = null;
 
 export function startReads(engineClient: ParcaeClient, engineStorage: RowStorage | null): void {
   client  = engineClient;
@@ -105,7 +110,7 @@ export function guarded(call: () => void): void {
 
 /** `view` holds the read until released; a live read draws at once, any other draws what storage kept, then asks the server. */
 export function retainRead(request: ReadRequest, view: ReadView): () => void {
-  const entry = reads.get(request.key) ?? open(request);
+  const entry = reads.get(request.key) ?? open(request, view.initial);
   if (entry.grace) clearTimeout(entry.grace);
   entry.grace = null;
   entry.views.add(view);
@@ -146,21 +151,17 @@ export function lostReads(): void {
   for (const entry of reads.values()) entry.live = false;
 }
 
-/**
- * The session settled as `userId` (`isReady`) or is settling. Rows were read as someone else, so
- * they go, except rows drawn from storage for the account the session may still settle on.
- */
-export function resetReads(isReady: boolean, userId: string | null): void {
-  ready  = isReady;
-  readAs = isReady ? userId : null;
+/** Drop rows the new session cannot draw and ask again once it settles. */
+export function resetReads(isReady: boolean): void {
+  ready = isReady;
   for (const entry of reads.values()) {
     stop(entry);
     if (!entry.views.size) {
       close(entry);
       continue;
     }
-    if (entry.storedUser === null || (isReady && entry.storedUser !== userId)) {
-      Object.assign(entry, { rows: [], total: 0, status: "loading", error: null, drawn: false, storageRead: false, storedUser: null, held: null });
+    if (!canDraw(client.session.state, entry.drawnUser)) {
+      Object.assign(entry, { rows: [], total: 0, status: "loading", error: null, drawn: false, storageRead: false, drawnUser: null, held: null });
     }
     notify(entry);
     readStored(entry);
@@ -168,25 +169,32 @@ export function resetReads(isReady: boolean, userId: string | null): void {
   }
 }
 
-function open(request: ReadRequest): Entry {
+function open(request: ReadRequest, initial?: InitialRows): Entry {
+  const fields = fieldsOf(request.steps);
+  const rows = initial?.rows ?? [];
+  // Model defaults never vouch for a column the server omitted.
+  const required = fields ? [...fields] : [];
+  const complete = initial?.rows.filter((row) =>
+    row.id && row.updatedAt && required.every((key) => Object.hasOwn(row, key)),
+  );
   const entry: Entry = {
     request,
-    fields      : fieldsOf(request.steps),
+    fields,
     views       : new Set(),
-    rows        : [],
-    total       : 0,
-    status      : "loading",
+    rows,
+    total       : rows.length,
+    status      : initial ? "ready" : "loading",
     error       : null,
     answers     : 0,
-    drawn       : false,
+    drawn       : !!initial,
     live        : false,
     hash        : null,
     stopHearing : null,
     asked       : 0,
     inflight    : false,
     whole       : false,
-    storedUser  : null,
-    held        : null,
+    drawnUser   : initial?.user ?? null,
+    held        : complete ? holdings(complete, request.steps as QueryStep[]) : null,
     storageRead : false,
     storing     : null,
     grace       : null,
@@ -252,7 +260,7 @@ function ask(entry: Entry): void {
           error      : null,
           answers    : entry.answers + 1,
           drawn      : true,
-          storedUser : null,
+          drawnUser : null,
           held       : null,
         });
         attach(entry, result.hash);
@@ -265,7 +273,7 @@ function ask(entry: Entry): void {
         if (entry.asked !== at) return;
         entry.inflight = false;
         entry.error  = error;
-        entry.status = entry.answers && entry.rows.length ? "ready" : "error";
+        if (entry.status !== "ready" || (entry.answers && !entry.rows.length)) entry.status = "error";
         notify(entry);
       }),
   );
@@ -345,7 +353,7 @@ function readStored(entry: Entry): void {
   entry.storing = storage
     .read({ type: request.type, key: request.key, ids: request.ids, format: STORAGE_FORMAT })
     .then(({ user, list: kept, rows }) => {
-      if (entry.drawn || !user || (ready && user !== readAs)) return;
+      if (entry.drawn || !canDraw(client.session.state, user)) return;
       const data = new Map(rows.map((row) => [row.id, row.data]));
       const order: string[] = kept ? JSON.parse(kept.ids) : [...request.ids];
       // A kept list draws whole or not at all: one missing a row waits for the server.
@@ -355,7 +363,7 @@ function readStored(entry: Entry): void {
       if (!kept && drawn.length === 0) return;
       const found = drawn.map(({ row }) => row);
       const held = Object.fromEntries(drawn.flatMap(({ row, held }) => (held === undefined ? [] : [[String(row.id), held]])));
-      Object.assign(entry, { rows: found, total: kept?.total ?? found.length, drawn: true, storedUser: user, held });
+      Object.assign(entry, { rows: found, total: kept?.total ?? found.length, drawn: true, drawnUser: user, held });
       notify(entry);
     })
     .catch((error: Error) => {
@@ -370,11 +378,12 @@ function readStored(entry: Entry): void {
 
 /** Every answer the read's stores all keep is stored whole, rows and list, as the account read as. */
 function keepAnswer(entry: Entry): void {
-  if (!storage || !readAs || !entry.views.size || !sharesRecords(entry.fields)) return;
+  const { userId } = client.session.state;
+  if (!storage || !userId || !entry.views.size || !sharesRecords(entry.fields)) return;
   if ([...entry.views].some((view) => view.keeps?.(entry.rows) === false)) return;
   const ids = JSON.stringify(entry.rows.map((row) => row.id));
   const versions = holdings(entry.rows, entry.request.steps as QueryStep[]);
-  writeRows(readAs, entry.rows, entry.fields, versions, { key: entry.request.key, type: entry.request.type, ids, total: entry.total });
+  writeRows(userId, entry.rows, entry.fields, versions, { key: entry.request.key, type: entry.request.type, ids, total: entry.total });
 }
 
 let pending: { user: string; rows: AnsweredRow[]; lists: Map<string, StoredList> } | null = null;

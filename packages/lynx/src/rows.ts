@@ -10,7 +10,13 @@
 
 import { Model, SYM_VERSION, SYM_SERVER_MERGE, extractExpandFields, type WireRequest } from "@parcae/model";
 
+import type { SessionState } from "@parcae/sdk";
 import type { LiveRow } from "./live-query";
+
+/** An account's rows may draw until the first hello, then only for that account. */
+export function canDraw({ status, userId }: SessionState, user: string | null): boolean {
+  return !!user && (status === "pending" || userId === user);
+}
 
 /** A row as the server sent it: its fields, with joined references nested beside their `$field` ids. */
 export type ServerRow = Record<string, unknown>;
@@ -220,7 +226,7 @@ function unasked(existing: Model, fields: ReadonlySet<string>): ServerRow {
 }
 
 /** The fields of `row` its read asked for, each joined reference with its `$field` id. */
-function ownFields(row: ServerRow, fields: ReadonlySet<string>): ServerRow {
+export function ownFields(row: ServerRow, fields: ReadonlySet<string>): ServerRow {
   return Object.fromEntries(Object.entries(row).filter(([key]) => fields.has(key.replace(/^\$/, ""))));
 }
 

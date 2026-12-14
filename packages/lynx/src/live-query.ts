@@ -17,8 +17,8 @@ import { Model, SYM_SERVER_MERGE, serializeLazyQueryArgs, type QueryChain } from
 
 import { page } from "./page";
 import { layOver, waitingRemoves, waitingCreates } from "./writes";
-import type { Read, ReadView, ReadRequest } from "./reads";
-import { hold, fieldsOf, mergeRow, recordFor, forgetRecords, type Holder, type ServerRow } from "./rows";
+import type { Read, ReadView, ReadRequest, InitialRows } from "./reads";
+import { hold, canDraw, fieldsOf, ownFields, mergeRow, recordFor, forgetRecords, type Holder, type ServerRow } from "./rows";
 
 export type LiveStatus = "loading" | "ready" | "error";
 
@@ -59,9 +59,9 @@ export interface LiveQueryStore<T> {
   removeOptimistic(id: string): void;
 }
 
-export interface LiveQueryOptions<T = LiveRow> {
-  /** Hydrated rows to draw while the first answer is in flight. */
-  initial?: T[];
+export interface LiveQueryOptions {
+  /** The account's server rows for this query. A whole-row read needs whole rows. */
+  initial?: InitialRows;
   /** `false` reads the query without a server subscription, so no ops follow it. Default `true`. */
   subscribe?: boolean;
   /** The records the read is expected to hold, drawn from storage before its own list is kept. */
@@ -116,21 +116,28 @@ function requestOf(
 
 export function createLiveQuery<T extends LiveRow>(
   chainFactory: () => QueryChain<T>,
-  options: LiveQueryOptions<T> = {},
+  { initial, ...options }: LiveQueryOptions = {},
 ): LiveQueryStore<T> {
-  let items: T[] = options.initial ?? [];
+  let items: T[] = [];
   let optimistic: T[] = [];
-  let status: LiveStatus = options.initial ? "ready" : "loading";
+  let status: LiveStatus = "loading";
   let error: Error | null = null;
-  let total = items.length;
+  let total = 0;
   let answers = 0;
-  let drawn = !!options.initial;
+  let drawn = false;
   let snap: LiveSnapshot<T> | null = null;
   let storeEpoch = epoch;
 
   let chain: QueryChain<T> | null = null;
   let request: ReadRequest | null = null;
   let fields: ReadonlySet<string> | null = null;
+  const prepare = () => {
+    chain = chainFactory();
+    request = requestOf(chain, options);
+    fields = fieldsOf(request.steps);
+    return request;
+  };
+
   /** The engine's rows this store last saw, each as the page's object for it. */
   let seen = new WeakMap<ServerRow, T>();
   let seenAnswers = 0;
@@ -199,17 +206,19 @@ export function createLiveQuery<T extends LiveRow>(
    * The page's object for each row: a row seen before is the object it became; a new row merges
    * into the page's record for it over the fields this read asks for, or becomes one.
    */
-  const reconcile = (rows: readonly ServerRow[]): T[] => {
+  const reconcile = (rows: readonly ServerRow[], drawing = false): T[] => {
     const byId = new Map(items.filter((item) => item.id).map((item) => [item.id, item]));
     const next = rows.flatMap((row) => {
       const known = seen.get(row);
-      if (known) return [known];
-      const fresh = hydrate(row);
+      if (known && !view.initial) return [known];
+      const fresh = known ?? hydrate(row);
       if (!fresh) return [];
       const existing =
         (fresh.id && (recordFor(fresh, fields) ?? byId.get(fresh.id) ?? optimistic.find((o) => o.id === fresh.id))) ||
         (fresh.tmp && optimistic.find((o) => o.tmp === fresh.tmp));
-      if (existing) mergeRow(existing, fresh, row, fields, holder);
+      // While rendering, a store can draw a shared object but only its retained read can change it.
+      if (existing && drawing) return [existing];
+      if (existing && existing !== fresh) mergeRow(existing, fresh, row, fields, holder);
       seen.set(row, existing || fresh);
       return [existing || fresh];
     });
@@ -219,9 +228,7 @@ export function createLiveQuery<T extends LiveRow>(
   const view: ReadView = {
     changed(read: Read) {
       invalidate();
-      // Until the read holds an answer of its own, an error only reports itself over the drawn
-      // rows; with no error, as after a reset, only the caller's rows stand.
-      if (!read.drawn && (read.error ? drawn : items === options.initial)) {
+      if (!read.drawn && read.error && drawn) {
         if (error === read.error) return;
         error = read.error;
         return notify();
@@ -240,10 +247,23 @@ export function createLiveQuery<T extends LiveRow>(
     keeps: options.keeps,
   };
 
+  if (initial && canDraw(page().client.session.state, initial.user)) {
+    prepare();
+    const selected = fields;
+    view.initial = selected
+      ? { user: initial.user, rows: initial.rows.map((row) => ownFields(row, selected)) }
+      : initial;
+    items = reconcile(view.initial.rows, true);
+    total = items.length;
+    status = "ready";
+    drawn = true;
+  }
+
   /** The page's records went since this store last drew: it holds nothing of them. */
   const invalidate = () => {
     if (storeEpoch === epoch) return;
     storeEpoch = epoch;
+    view.initial = undefined;
     seen = new WeakMap();
     items = [];
     optimistic = [];
@@ -276,13 +296,12 @@ export function createLiveQuery<T extends LiveRow>(
       listeners.add(onChange);
       refs++;
       if (refs === 1) {
-        chain = chainFactory();
-        request = requestOf(chain, options);
-        fields = fieldsOf(request.steps as never);
+        const read = view.initial ? request! : prepare();
         registry.add(internal);
         live = false;
         const before = answers;
-        release = page().retain(request, view);
+        release = page().retain(read, view);
+        view.initial = undefined;
         // A read the engine kept live is current: retaining it counts as an answer.
         if (live && answers === before) {
           answers++;
