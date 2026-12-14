@@ -113,9 +113,8 @@ function stubKeyspace(
   );
 }
 
-async function build(name?: string): Promise<{ svc: QueueService; redis: any }> {
+function build(name?: string) {
   const svc = new QueueService({ url: "redis://localhost:6379", name });
-  await svc.building;
   return { svc, redis: mocks.ioredisInstances[0] };
 }
 
@@ -138,7 +137,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("reports an unregistered same-namespace queue holding waiting jobs, with counts", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, {
       "parcae-fax-extract": { wait: 3 },
       "parcae-fax%3Aextract": { wait: 0 },
@@ -153,7 +152,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("counts every state a stranded job can sit in, not just wait", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, {
       "parcae-a": { delayed: 2 },
       "parcae-b": { prioritized: 1 },
@@ -176,7 +175,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("matches only queue meta keys, so unrelated bull keys are never scanned", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, { "parcae-x": { wait: 1 } });
 
     await svc.findOrphanQueues([]);
@@ -191,7 +190,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("follows the SCAN cursor to the end of a paginated keyspace", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     const queues: Record<string, Counts> = {};
     for (let i = 0; i < 12; i++) queues[`parcae-job${i}`] = {};
     // Only the last page holds the orphan, so a scan that stops after
@@ -205,7 +204,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("stays silent on registered queues and on orphans with no undone jobs", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, {
       "parcae-live%3Ajob": { wait: 5 },
       "parcae-history-only": {},
@@ -217,7 +216,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("ignores queues outside this service's namespace", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, {
       "otherapp-stranded": { wait: 9 },
       // Prefix must match `parcae-`, not merely start with `parcae`.
@@ -230,7 +229,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("reports the bare default-name queue when it holds stranded jobs", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     // The pre-per-name-routing trap: repeatables stranded on the bare
     // `parcae` queue that nothing consumes after the cutover.
     stubKeyspace(redis, { parcae: { wait: 16 } });
@@ -241,7 +240,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("flags the scan incomplete instead of silently reporting a clean result", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     redis.scan = vi.fn(async () => {
       throw new Error("NOPERM this user has no permissions to run 'scan'");
     });
@@ -254,7 +253,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("marks a partial result incomplete when a per-queue read fails", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     stubKeyspace(redis, {
       "parcae-a": { wait: 1 },
       "parcae-b": { wait: 1 },
@@ -273,7 +272,7 @@ describe("QueueService.findOrphanQueues", () => {
   });
 
   it("gives up within the timeout when Redis never answers, so boot is never blocked", async () => {
-    const { svc, redis } = await build();
+    const { svc, redis } = build();
     // A shared ioredis is built with maxRetriesPerRequest: null, which
     // BullMQ requires for blocking ops. ioredis only flushes pending
     // commands with an error when that option is a NUMBER, so a command
@@ -286,9 +285,8 @@ describe("QueueService.findOrphanQueues", () => {
     expect(result).toEqual({ orphans: [], incomplete: true });
   });
 
-  it("returns a complete empty result in the in-process fallback (no Redis URL)", async () => {
+  it("returns a complete empty result without a Redis URL", async () => {
     const svc = new QueueService({});
-    await svc.building;
 
     await expect(svc.findOrphanQueues([])).resolves.toEqual({
       orphans: [],
@@ -300,7 +298,7 @@ describe("QueueService.findOrphanQueues", () => {
     // `parcae-two` is a different service on the same Redis. Its queues
     // start with `parcae-`, so a naive prefix test claims them and tells
     // the operator to drain queues another live service is draining.
-    const { svc, redis } = await build("parcae-two");
+    const { svc, redis } = build("parcae-two");
     stubKeyspace(redis, {
       "parcae-fax%3Aextract": { wait: 2 },
       "parcae-two-fax%3Aextract": { wait: 0 },

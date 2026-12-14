@@ -430,7 +430,7 @@ would silently bypass every save hook, validation included.)
   data?,        // Raw request data (when applicable)
   user?,        // Authenticated user { id, ... } | null (from request AsyncLocalStorage)
   lock(key, ttl?),             // Distributed lock; ttl default 120000ms; returns async unlock()
-  enqueue(name, data, opts?),  // Queue a job; returns Job | null (deduped by jobId) | false (no REDIS_URL)
+  enqueue(name, data, opts?),  // Queue a job; returns Job | false (no REDIS_URL)
   onError(fn),                 // Register a LIFO compensating action (see below)
 }
 ```
@@ -479,10 +479,10 @@ job("dialogue:audio", handler, { concurrency: 24 });
 import { enqueue } from "@parcae/backend";
 
 await enqueue("post:index", { postId: "abc" });
-await enqueue("post:index", { postId: "abc" }, { jobId: "post:index:abc" }); // dedup
+await enqueue("post:index", { postId: "abc" }, { deduplication: { id: "abc" } });
 ```
 
-`enqueue` returns the BullMQ `Job`, `null` if deduped by `jobId`, or `false` if no queue is configured (`REDIS_URL` unset).
+`enqueue` returns a BullMQ `Job` or `false` if no queue is configured. Both enqueue functions pass options to BullMQ. A job ID stays reserved until the job is removed. To allow another run after completion or failure, use `deduplication`. To inspect a queue, call `getQueue()?.forJob(jobName)` with the registered name.
 
 ## Crons
 

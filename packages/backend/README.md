@@ -251,12 +251,12 @@ interface HookContext {
   data?: Record<string, any>;
   user?: { id: string; [key: string]: any } | null;
   lock(key, ttl?): Promise<() => Promise<void>>;
-  enqueue(name, data, opts?): Promise<Job | false | null>;
+  enqueue(name, data, opts?): Promise<Job | false>;
   onError(fn: () => Promise<void> | void): void;
 }
 ```
 
-`enqueue` returns the BullMQ `Job` if added, `null` if deduped by `jobId`, or `false` if no queue is configured (REDIS_URL not set). `onError` registers a compensating cleanup that runs in LIFO order if any later before-hook, the DB write, or an after-hook throws — use it to roll back external side effects (Clerk users, S3 uploads, Stripe subscriptions).
+`enqueue` returns a BullMQ `Job`, or `false` when no queue is configured. `onError` registers a compensating cleanup that runs in LIFO order if any later before-hook, the DB write, or an after-hook throws — use it to roll back external side effects (Clerk users, S3 uploads, Stripe subscriptions).
 
 ### Hook Options
 
@@ -282,21 +282,17 @@ job("post:index", async ({ data, bullJob, attempt }) => {
 });
 ```
 
-Jobs retry 3 times with exponential backoff (5s base).
+Each job has three attempts with exponential backoff (5s base).
 
 ### Standalone enqueue
 
-You can enqueue jobs from anywhere — not just hook contexts:
+Use `jobId` to keep a job unique until BullMQ removes its record. Use
+`deduplication` to permit another run as soon as the job completes or fails.
 
 ```typescript
 import { enqueue } from "@parcae/backend";
 
-await enqueue("post:index", { postId: post.id });
-await enqueue(
-  "post:index",
-  { postId: post.id },
-  { jobId: `post:index:${post.id}` },
-); // deduped
+await enqueue("post:index", { postId: post.id }, { deduplication: { id: post.id } });
 ```
 
 ## BackendAdapter
@@ -385,19 +381,6 @@ try {
 } finally {
   await unlock();
 }
-```
-
-## Queue
-
-BullMQ queue management. Falls back gracefully when Redis is unavailable.
-
-```typescript
-import { QueueService, addJobIfNotExists } from "@parcae/backend";
-
-const queue = new QueueService({ url: "redis://localhost:6379" });
-await queue.building;
-
-await addJobIfNotExists(queue.get(), "post:index", { postId: "abc" });
 ```
 
 ## Realtime Subscriptions
@@ -491,7 +474,7 @@ probes.
 ### Per-job-name queues
 
 Each registered job is enqueued into its own BullMQ queue, named
-`${defaultName}-${jobName}` (e.g. `parcae-panel`, `parcae-post.index`).
+`${namespace}-${jobName}` (e.g. `parcae-panel`, `parcae-post.index`).
 `%` and `:` in either component are percent-escaped because BullMQ v5
 rejects colons in queue names, so `post:index` becomes the queue
 `parcae-post%3Aindex` — the job-side identifier keeps its original
@@ -508,7 +491,7 @@ slow or unreachable Redis cannot delay startup. A scan that could not
 finish reports `incomplete` rather than an empty result, because a
 detector that silently fails is worse than none.
 
-Scope is the bare `defaultName` queue plus the `${defaultName}-` prefix,
+Scope is the bare `defaultName` queue plus the `${namespace}-` prefix,
 which a sibling service whose own name extends this one also matches.
 Treat a reported queue as a candidate to investigate, not proof.
 Workers subscribe to specific queues, so an operator can split workloads
@@ -520,22 +503,11 @@ RUN_JOBS=panel,image       # only handle panel + image jobs on this fleet
 RUN_JOBS=false             # don't process any jobs (enqueue still works)
 ```
 
-Each worker uses its own per-job `concurrency` from
-`job(name, handler, { concurrency })`. **Total in-flight work is the
-sum of opted-in concurrencies**, not the max — that was the
-pre-routing footgun. So a worker with `panel=16 image=32 voice=32` is
-running up to **80** concurrent BullMQ jobs, not 32.
+Each worker uses its job’s `concurrency` setting. The process limit is the sum of these settings.
 
 Unknown names in `RUN_JOBS` (typos) log a warning at startup but don't
 hard-fail — useful when staged rollouts mean a job hasn't been
 registered yet in this version.
-
-> ⚠️ **Hard cutover from pre-routing versions.** No worker subscribes to
-> the bare `${defaultName}` queue any more. If you're upgrading across
-> this boundary, drain any in-flight legacy jobs **before** deploying
-> (the BullMQ CLI, `redis-cli DEL bull:<name>:*`, or a one-off script).
-> After the upgrade, any jobs still sitting in `${defaultName}` will
-> stay there until you clean them up manually.
 
 Third-party consumers (e.g. a GPU pod processing only the `depth`
 queue) can use BullMQ directly:
@@ -547,35 +519,7 @@ import { connection } from "./redis";
 new Worker("parcae-depth", processor, { connection, concurrency: 4 });
 ```
 
-> ⚠️ **Booleans are strict.** `RUN_SERVER=false` actually means false. The
-> earlier `z.coerce.boolean()` coercion treated _any non-empty string as
-> true_, which silently broke `SERVER=false` and `DAEMON=false`. We now
-> accept `{true,false,1,0,yes,no,on,off}` (case-insensitive) and reject
-> the rest with a clear error at startup.
-
-### Migrating from pre-0.8.2
-
-Pre-0.8.2 versions enqueued every job into a single shared queue
-(named `${JOB_QUEUE_NAME}`, default `parcae`). The new version routes
-each job to its own queue. **Hard cutover** — no transitional worker
-drains the old queue.
-
-1. **Before deploying**, drain any in-flight jobs from the legacy
-   queue. The cheapest way is to let it idle until empty:
-
-       redis-cli LLEN bull:parcae:wait        # count waiting jobs
-       redis-cli LLEN bull:parcae:active      # in-flight
-       redis-cli ZCARD bull:parcae:delayed    # scheduled / retry-backoff
-
-   Or, if you don't care about the in-flight work, nuke it:
-
-       redis-cli --scan --pattern 'bull:parcae:*' | xargs redis-cli DEL
-
-2. **External Workers/Queues** in your codebase that referenced the
-   legacy queue name directly (e.g. `new Queue("parcae")`) need to
-   move to `new Queue("parcae-<jobname>")` (dash-separated — BullMQ
-   v5 rejects colons in queue names) or use `enqueue()` /
-   `queue.queueNameFor("<jobname>")` instead.
+The boolean flags accept `true,false,1,0,yes,no,on,off` in any case.
 
 ## Exports
 
@@ -617,14 +561,12 @@ import {
 import {
   PubSub,
   QueueService,
-  addJobIfNotExists,
   QuerySubscriptionManager,
 } from "@parcae/backend";
-import { enqueue, lock, getQueue, getPubSub } from "@parcae/backend";
+import { enqueue, enqueueMany, lock, getQueue, getPubSub } from "@parcae/backend";
 import type {
   PubSubConfig,
   QueueConfig,
-  EnqueueOptions,
 } from "@parcae/backend";
 
 // Auth (interface only — implementations in separate packages)

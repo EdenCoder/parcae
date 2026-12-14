@@ -37,11 +37,7 @@ export interface JobContext {
 export type JobHandler = (ctx: JobContext) => Promise<any>;
 
 export interface JobOptions {
-  /**
-   * Max number of this job that can run concurrently in the worker.
-   * The worker's overall concurrency is set to the highest value
-   * across all registered jobs (minimum 1).
-   */
+  /** Number of jobs this worker can process at the same time. */
   concurrency?: number;
   /**
    * How long BullMQ holds this job's lock, in ms. Default 30_000.

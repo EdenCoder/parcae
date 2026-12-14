@@ -28,9 +28,9 @@ const mocks = vi.hoisted(() => {
 
   const QueueService = vi.fn().mockImplementation(function () {
     const queue = {
-      building: Promise.resolve(),
       close: vi.fn(async () => {}),
-      get: vi.fn(() => ({})),
+      forJob: vi.fn(),
+      getConnection: vi.fn(() => ({})),
       queueNameFor: vi.fn(
         (name: string) => `parcae-${name.replace(/%/g, "%25").replace(/:/g, "%3A")}`,
       ),
@@ -144,7 +144,6 @@ vi.mock("../services/pubsub", () => ({ PubSub: mocks.PubSub }));
 vi.mock("../services/queue", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/queue")>()),
   QueueService: mocks.QueueService,
-  addJobIfNotExists: vi.fn(),
 }));
 vi.mock("../services/change-bus", () => ({ ChangeBus: mocks.ChangeBus }));
 vi.mock("../logger", () => ({ log: mocks.log }));

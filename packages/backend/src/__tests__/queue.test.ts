@@ -1,27 +1,3 @@
-/**
- * Tests for `QueueService` — shared ioredis sharing for BullMQ.
- *
- * Production cost model: with N registered jobs (= N Queues + N Workers),
- * BullMQ used to open ~3N Redis connections per worker process:
- *   - 1 ioredis per Queue (command ops)
- *   - 1 ioredis per Worker (command ops)
- *   - 1 ioredis per Worker (blocking — BLMOVE, etc.)
- *
- * The fix (DOL-1043): construct ONE shared `IORedis` instance at
- * QueueService boot, pass it to every Queue + Worker constructor.
- * BullMQ recognises the shared instance and:
- *   - Reuses it for command ops on every Queue + Worker.
- *   - Calls `.duplicate()` per Worker to create a fresh blocking
- *     connection (this can't be shared by design — blocking ops would
- *     serialize across the workers).
- *
- * Result: 3N → N+1 connections per process. For 30 jobs: 90 → 31.
- *
- * We mock `bullmq` and `ioredis` to keep the test hermetic — verifying
- * that the right *thing* gets passed to BullMQ rather than that BullMQ
- * itself does what we expect (BullMQ has its own tests for that).
- */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ─── Hoisted mocks ───────────────────────────────────────────────
@@ -85,13 +61,11 @@ const mocks = vi.hoisted(() => {
     workerInstances.push(this);
   });
 
-  const Job = { fromId: vi.fn() };
 
   return {
     IORedis,
     Queue,
     Worker,
-    Job,
     ioredisInstances,
     queueInstances,
     workerInstances,
@@ -102,7 +76,6 @@ const mocks = vi.hoisted(() => {
       IORedis.mockClear();
       Queue.mockClear();
       Worker.mockClear();
-      Job.fromId.mockReset();
     },
   };
 });
@@ -115,11 +88,10 @@ vi.mock("ioredis", () => ({
 vi.mock("bullmq", () => ({
   Queue: mocks.Queue,
   Worker: mocks.Worker,
-  Job: mocks.Job,
 }));
 
 // Late import so the mocks above are in place.
-import { QueueService, addJobIfNotExists } from "../services/queue";
+import { QueueService } from "../services/queue";
 import { _clearServices, _setServices, enqueue } from "../services/context";
 
 describe("QueueService — shared ioredis", () => {
@@ -130,18 +102,16 @@ describe("QueueService — shared ioredis", () => {
     vi.restoreAllMocks();
   });
 
-  it("creates a single shared ioredis instance when a URL is provided", async () => {
-    const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
+  it("creates a single shared ioredis instance when a URL is provided", () => {
+    new QueueService({ url: "redis://localhost:6379" });
 
     // Exactly one IORedis instance should be constructed at boot —
     // shared by every Queue and Worker downstream.
     expect(mocks.IORedis).toHaveBeenCalledTimes(1);
   });
 
-  it("constructs the shared instance with maxRetriesPerRequest: null", async () => {
-    const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
+  it("constructs the shared instance with maxRetriesPerRequest: null", () => {
+    new QueueService({ url: "redis://localhost:6379" });
 
     // BullMQ requires `maxRetriesPerRequest: null` on any ioredis
     // instance used for blocking commands. Since the shared instance
@@ -155,22 +125,20 @@ describe("QueueService — shared ioredis", () => {
     expect(opts?.maxRetriesPerRequest).toBeNull();
   });
 
-  it("does NOT create an ioredis when no URL is provided (in-process fallback)", async () => {
+  it("does NOT create an ioredis when no URL is provided", () => {
     const svc = new QueueService({});
-    await svc.building;
     expect(mocks.IORedis).not.toHaveBeenCalled();
-    expect(svc.get()).toBeNull();
+    expect(svc.forJob("queue-a")).toBeNull();
   });
 
-  it("passes the shared ioredis instance to every Queue (not a ConnectionOptions object)", async () => {
+  it("passes the shared ioredis instance to every Queue (not a ConnectionOptions object)", () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
 
     const sharedRedis = mocks.ioredisInstances[0];
     expect(sharedRedis).toBeDefined();
 
-    const queueA = svc.get("queue-a");
-    const queueB = svc.get("queue-b");
+    const queueA = svc.forJob("queue-a");
+    const queueB = svc.forJob("queue-b");
     expect(queueA).not.toBeNull();
     expect(queueB).not.toBeNull();
 
@@ -182,30 +150,28 @@ describe("QueueService — shared ioredis", () => {
     expect(mocks.queueInstances[1]!.opts.connection).toBe(sharedRedis);
   });
 
-  it("passes the shared ioredis instance to every Worker", async () => {
+  it("passes the shared ioredis instance to every Worker", () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
 
     const sharedRedis = mocks.ioredisInstances[0];
 
     const processor = async () => {};
-    svc.createWorker("queue-a", processor, 2);
-    svc.createWorker("queue-b", processor, 4);
+    svc.createWorker("queue-a", processor, { concurrency: 2 });
+    svc.createWorker("queue-b", processor, { concurrency: 4 });
 
     expect(mocks.Worker).toHaveBeenCalledTimes(2);
     expect(mocks.workerInstances[0]!.opts.connection).toBe(sharedRedis);
     expect(mocks.workerInstances[1]!.opts.connection).toBe(sharedRedis);
-    // The concurrency arg still propagates correctly (DOL-180).
+    expect(mocks.workerInstances[0]!.name).toBe(svc.queueNameFor("queue-a"));
     expect(mocks.workerInstances[0]!.opts.concurrency).toBe(2);
     expect(mocks.workerInstances[1]!.opts.concurrency).toBe(4);
   });
 
-  it("reuses the same Queue instance for repeated get(name) — no new ioredis or Queue", async () => {
+  it("reuses the same Queue instance for repeated requests for a job — no new ioredis or Queue", () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
 
-    const first = svc.get("queue-a");
-    const second = svc.get("queue-a");
+    const first = svc.forJob("queue-a");
+    const second = svc.forJob("queue-a");
     expect(first).toBe(second);
     expect(mocks.Queue).toHaveBeenCalledTimes(1);
     // Still just the one shared ioredis from boot.
@@ -214,10 +180,9 @@ describe("QueueService — shared ioredis", () => {
 
   it("close() quits the shared ioredis after closing queues + workers", async () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
 
     const sharedRedis = mocks.ioredisInstances[0];
-    svc.get("queue-a");
+    svc.forJob("queue-a");
     svc.createWorker("queue-a", async () => {});
 
     await svc.close();
@@ -231,16 +196,14 @@ describe("QueueService — shared ioredis", () => {
 
   it("close() is a safe no-op when no URL was provided", async () => {
     const svc = new QueueService({});
-    await svc.building;
     await expect(svc.close()).resolves.toBeUndefined();
     expect(mocks.IORedis).not.toHaveBeenCalled();
   });
 
-  it("forceClose aborts workers and disconnects Redis without awaiting drain", async () => {
+  it("forceClose aborts workers and disconnects Redis without awaiting drain", () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
     const redis = mocks.ioredisInstances[0];
-    svc.get("queue-a");
+    svc.forJob("queue-a");
     svc.createWorker("queue-a", async () => {});
 
     svc.forceClose();
@@ -248,14 +211,13 @@ describe("QueueService — shared ioredis", () => {
     expect(mocks.workerInstances[0]!.close).toHaveBeenCalledWith(true);
     expect(mocks.queueInstances[0]!.close).toHaveBeenCalledTimes(1);
     expect(redis.disconnect).toHaveBeenCalledWith(false);
-    expect(svc.get()).toBeNull();
+    expect(svc.forJob("queue-a")).toBeNull();
   });
 
-  it("handles TLS rediss:// URLs (passes tls option through to ioredis)", async () => {
-    const svc = new QueueService({
+  it("handles TLS rediss:// URLs (passes tls option through to ioredis)", () => {
+    new QueueService({
       url: "rediss://user:pass@my-host:6380",
     });
-    await svc.building;
 
     const lastCall = (mocks.IORedis as any).mock.calls.at(-1) ?? [];
     const opts = lastCall.find(
@@ -269,54 +231,12 @@ describe("QueueService — shared ioredis", () => {
   });
 });
 
-describe("addJobIfNotExists", () => {
-  beforeEach(() => {
-    mocks.Job.fromId.mockReset().mockResolvedValue(null);
-  });
-
-  it("keys the recent cache by queue and job id", async () => {
-    const queueA = {
-      name: "queue-a",
-      add: vi.fn(async () => ({ id: "same" })),
-    };
-    const queueB = {
-      name: "queue-b",
-      add: vi.fn(async () => ({ id: "same" })),
-    };
-
-    await addJobIfNotExists(queueA as any, "build", {}, { jobId: "same" });
-    await addJobIfNotExists(queueB as any, "build", {}, { jobId: "same" });
-
-    expect(queueA.add).toHaveBeenCalledTimes(1);
-    expect(queueB.add).toHaveBeenCalledTimes(1);
-  });
-
-  it("only records the recent cache after enqueue succeeds", async () => {
-    const queue = {
-      name: "queue-retry",
-      add: vi
-        .fn()
-        .mockRejectedValueOnce(new Error("redis unavailable"))
-        .mockResolvedValueOnce({ id: "retry" }),
-    };
-
-    await expect(
-      addJobIfNotExists(queue as any, "build", {}, { jobId: "retry" }),
-    ).rejects.toThrow("redis unavailable");
-    await expect(
-      addJobIfNotExists(queue as any, "build", {}, { jobId: "retry" }),
-    ).resolves.toEqual({ id: "retry" });
-    expect(queue.add).toHaveBeenCalledTimes(2);
-  });
-});
-
 describe("enqueue", () => {
   beforeEach(() => mocks.reset());
   afterEach(() => _clearServices());
 
-  it("forwards native deduplication without entering the jobId cache", async () => {
+  it("forwards native deduplication to the job queue", async () => {
     const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
     _setServices(svc, {} as any);
     const data = { postId: "abc" };
     const deduplication = { id: "post:abc", keepLastIfActive: true };
@@ -325,34 +245,6 @@ describe("enqueue", () => {
       id: "created",
     });
 
-    expect(mocks.queueInstances[0].add).toHaveBeenCalledWith("post:index", data, {
-      deduplication,
-      removeOnComplete: 100,
-      removeOnFail: 50,
-    });
-    expect(mocks.Job.fromId).not.toHaveBeenCalled();
-  });
-
-  it("preserves the existing jobId path when native deduplication is also supplied", async () => {
-    const svc = new QueueService({ url: "redis://localhost:6379" });
-    await svc.building;
-    _setServices(svc, {} as any);
-
-    await enqueue("post:index", {}, {
-      jobId: "legacy:abc",
-      deduplication: { id: "post:abc", keepLastIfActive: true },
-      removeOnComplete: false,
-      removeOnFail: 7,
-    });
-
-    expect(mocks.Job.fromId).toHaveBeenCalledWith(
-      mocks.queueInstances[0],
-      "legacy.abc",
-    );
-    expect(mocks.queueInstances[0].add).toHaveBeenCalledWith("post:index", {}, {
-      jobId: "legacy.abc",
-      removeOnComplete: false,
-      removeOnFail: 7,
-    });
+    expect(mocks.queueInstances[0].add).toHaveBeenCalledWith("post:index", data, { deduplication });
   });
 });
