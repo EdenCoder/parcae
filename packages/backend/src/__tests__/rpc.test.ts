@@ -355,10 +355,9 @@ describe("resolveRuntimeFlags — RUN_CRONS", () => {
 
 describe("QueueService — per-job-name queue routing", () => {
   // No Redis URL → no connection; we're only exercising the naming helpers
-  // and the configured defaultName, which work without a backing Redis.
+  // and the configured namespace, which work without a backing Redis.
   it("derives per-job queue names with the default namespace", () => {
     const q = new QueueService();
-    expect(q.defaultName).toBe("parcae");
     expect(q.queueNameFor("panel")).toBe("parcae-panel");
     expect(q.queueNameFor("post.index")).toBe("parcae-post.index");
     // Dot-notation job names (the dollhouse convention) survive intact.
@@ -380,17 +379,15 @@ describe("QueueService — per-job-name queue routing", () => {
     );
   });
 
-  it("honours a custom defaultName", () => {
+  it("honours a custom namespace", () => {
     const q = new QueueService({ name: "myapp" });
-    expect(q.defaultName).toBe("myapp");
     expect(q.queueNameFor("panel")).toBe("myapp-panel");
   });
 
-  it("get() returns null without a Redis connection", () => {
+  it("a job has no queue without a Redis connection", () => {
     // Without REDIS_URL we can't instantiate Queues — confirms the safe
     // fallback so unit tests don't accidentally open Redis sockets.
     const q = new QueueService();
-    expect(q.get()).toBeNull();
-    expect(q.get("parcae-panel")).toBeNull();
+    expect(q.forJob("panel")).toBeNull();
   });
 });

@@ -621,21 +621,10 @@ export class Model extends EventEmitter {
   static readonly updateReadonlyFields:
     | readonly string[]
     | ((ctx: ScopeContext) => readonly string[]) = [];
-  /**
-   * Field-level read protection for the default `sanitize()`. Listed
-   * columns are stripped from the response shape so a column like
-   * `passwordHash` / `apiKey` / `inviteToken` doesn't leak through
-   * the auto-CRUD GET endpoints.
-   *
-   * Subclasses that override `sanitize()` directly bypass this list —
-   * they get full control over the shape. This is the safety net for
-   * the default path.
-   *
-   * Default is empty (no extra restrictions) so existing models stay
-   * backward-compatible. Encourage opting-in for any model with
-   * sensitive columns.
-   */
+  /** Columns excluded from client reads and from full rows sent through sanitize(). */
   static readonly privateFields: readonly string[] = [];
+  /** Only these top-level keys of the named JSON objects are public. */
+  static readonly publicJson?: Readonly<Record<string, readonly string[]>>;
   /**
    * Named shapes of a row, built from its columns on the server after
    * `sanitize()` and never stored. A read picks one in `select`: by
@@ -1567,39 +1556,18 @@ export class Model extends EventEmitter {
     }
   }
 
-  /**
-   * Project this instance into the shape that's safe to send to a
-   * client. Subclasses can override for full control; the default
-   * implementation projects every column EXCEPT those listed in
-   * `static privateFields` on the subclass.
-   *
-   * The auto-CRUD routes (`GET /v1/<type>` / `GET /v1/<type>/:id`)
-   * call this on every row. A subclass with a column like
-   * `passwordHash` should add it to `privateFields`:
-   *
-   *   class User extends Model {
-   *     static privateFields = ["passwordHash", "resetToken"]
-   *     passwordHash: string = ""
-   *     ...
-   *   }
-   *
-   * `user` is supplied so subclasses can implement self-vs-other
-   * projections (e.g. show your own private notes but not someone
-   * else's). Default implementation ignores it — it's a uniform
-   * shape for everyone.
-   */
+  /** Also applies to full records returned by writes and custom controllers. */
   sanitize(_user?: { id: string }): Record<string, any> {
     const ModelClass = this.constructor as typeof Model;
-    const privateFields = ModelClass.privateFields;
-    // `type` comes from the static — it's never been an instance
-    // field. Output shape stays identical to pre-cleanup callers.
-    const out: Record<string, any> = {
-      type: ModelClass.type,
-      ...this.__data,
-    };
-    if (privateFields && privateFields.length > 0) {
-      for (const field of privateFields) {
-        delete out[field];
+    const out: Record<string, any> = { type: ModelClass.type, ...this.__data };
+    for (const field of ModelClass.privateFields) delete out[field];
+    if (ModelClass.publicJson) {
+      for (const [field, keys] of Object.entries(ModelClass.publicJson)) {
+        const value = out[field];
+        if (value == null) continue;
+        out[field] = Object.fromEntries(
+          keys.filter((key) => Object.hasOwn(value, key)).map((key) => [key, value[key]]),
+        );
       }
     }
     for (const field of this[SYM_REF_FIELDS]) {

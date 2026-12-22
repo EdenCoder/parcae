@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => {
   let listenError: Error | null = null;
 
   const knex = vi.fn(() => {
-    const db = { destroy: vi.fn(async () => {}) };
+    const db = { on: vi.fn(), destroy: vi.fn(async () => {}) };
     dbs.push(db);
     return db;
   });
@@ -28,9 +28,9 @@ const mocks = vi.hoisted(() => {
 
   const QueueService = vi.fn().mockImplementation(function () {
     const queue = {
-      building: Promise.resolve(),
       close: vi.fn(async () => {}),
-      get: vi.fn(() => null),
+      forJob: vi.fn(),
+      getConnection: vi.fn(() => null),
       queueNameFor: vi.fn((name: string) => `parcae-${name}`),
       createWorker: vi.fn(),
     };
@@ -134,7 +134,6 @@ vi.mock("../services/pubsub", () => ({ PubSub: mocks.PubSub }));
 vi.mock("../services/queue", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/queue")>()),
   QueueService: mocks.QueueService,
-  addJobIfNotExists: vi.fn(),
 }));
 vi.mock("../services/change-bus", () => ({ ChangeBus: mocks.ChangeBus }));
 vi.mock("../server", () => ({

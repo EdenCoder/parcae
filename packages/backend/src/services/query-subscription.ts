@@ -7,7 +7,7 @@
 import type { ModelConstructor, QueryChain, ScopeContext } from "@parcae/model";
 import { extractExpandFields, stripExpandSteps } from "@parcae/model";
 import type { BackendAdapter } from "../adapters/model";
-import { getRefLoader } from "./context";
+import { RefLoader } from "./ref-loader";
 import { deniedFields } from "./field-policy";
 import { pickSelection, type Selection } from "./derived-fields";
 import {
@@ -210,13 +210,11 @@ export async function runQueryStatic(opts: RunQueryStaticOptions): Promise<RunQu
   );
 
   if (expandResolved.length > 0) {
-    const loader = getRefLoader();
-    if (loader) {
-      await hydrateExpansions(items, expandResolved, loader, user);
-    }
-    // No RefLoader → rows go out un-expanded. Mirrors
-    // `runQuerySubscription`'s behaviour — only happens for paths
-    // that bypass `runWithRequestContext`.
+    // Never put projected rows into the request loader used by server code.
+    const loader = new RefLoader((type, ids) =>
+      opts.adapter.batchFindByType(type, ids, "client"),
+    );
+    await hydrateExpansions(items, expandResolved, loader, user);
   }
 
   return { items, totalCount };

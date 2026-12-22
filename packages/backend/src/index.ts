@@ -21,14 +21,14 @@ export type { Config, RuntimeFlags } from "./config";
 export { createServer_ } from "./server";
 
 // Adapters
-export { BackendAdapter } from "./adapters/model";
+export { BackendAdapter, jsonKeys, publicColumns } from "./adapters/model";
 export type { BackendServices } from "./adapters/model";
 export { registerModelRoutes } from "./adapters/routes";
 
 // Services
 export { PubSub } from "./services/pubsub";
 export type { PubSubConfig } from "./services/pubsub";
-export { QueueService, addJobIfNotExists } from "./services/queue";
+export { QueueService } from "./services/queue";
 export type { QueueConfig } from "./services/queue";
 export { QuerySubscriptionManager } from "./services/subscriptions";
 export type { QueryEmitEnvelope } from "./services/subscriptions";
@@ -73,7 +73,6 @@ export {
   _clearServices,
   isRequestContext,
 } from "./services/context";
-export type { EnqueueOptions } from "./services/context";
 
 // Auth (adapter interface — implementations in @parcae/auth-betterauth, @parcae/auth-clerk)
 export type { AuthAdapter, AuthSession, AuthSetupContext } from "./auth";

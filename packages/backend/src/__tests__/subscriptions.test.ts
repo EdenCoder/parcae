@@ -385,8 +385,7 @@ describe("QuerySubscriptionManager", () => {
     });
 
     it("hydrates initial expansions once through the primary adapter", async () => {
-      const readBatch = vi.fn(async () => new Map());
-      const writeBatch = vi.fn(
+      const batch = vi.fn(
         async () =>
           new Map([
             [
@@ -399,10 +398,7 @@ describe("QuerySubscriptionManager", () => {
       );
       const query: any = {
         __modelType: "asset",
-        __adapter: {
-          batchFindByType: readBatch,
-          batchFindByTypeOnWrite: writeBatch,
-        },
+        __adapter: { batchFindByType: batch },
         exec: () => ({
           toSQL: () => ({ sql: "SELECT expanded", bindings: [] }),
         }),
@@ -429,8 +425,8 @@ describe("QuerySubscriptionManager", () => {
           $file: "f1",
         },
       ]);
-      expect(readBatch).not.toHaveBeenCalled();
-      expect(writeBatch).toHaveBeenCalledTimes(1);
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(batch).toHaveBeenCalledWith("file", ["f1"], "subscription");
     });
 
     it("should create separate subscriptions for different queries", async () => {
@@ -1098,7 +1094,7 @@ describe("QuerySubscriptionManager", () => {
     it("turns away a changed row its own steps reject without a scoped read", async () => {
       const stored = new Map([["p2", { __data: { id: "p2", owner: "other" } }]]);
       const tracked = createTrackedQuerySource("project", [row("p1", { owner: "me" })], {
-        adapter: { batchFindByTypeOnWrite: async () => stored },
+        adapter: { batchFindByType: async () => stored },
       });
       await manager.subscribe({
         socketId: "s1",
@@ -1305,8 +1301,7 @@ describe("QuerySubscriptionManager", () => {
           }),
         );
       const adapter = {
-        batchFindByType: vi.fn(async () => new Map()),
-        batchFindByTypeOnWrite: vi.fn(loadFiles),
+        batchFindByType: vi.fn(loadFiles),
       };
       const tracked = createTrackedQuerySource(
         "asset",
@@ -1326,7 +1321,7 @@ describe("QuerySubscriptionManager", () => {
         query: tracked.query,
         expand,
       });
-      adapter.batchFindByTypeOnWrite.mockClear();
+      adapter.batchFindByType.mockClear();
       files.set("f1", { id: "f1", url: "after" });
 
       manager.onModelChange("file", {
@@ -1338,8 +1333,7 @@ describe("QuerySubscriptionManager", () => {
       await tick();
 
       expect(tracked.calls).toEqual({ find: 1, targeted: [] });
-      expect(adapter.batchFindByType).not.toHaveBeenCalled();
-      expect(adapter.batchFindByTypeOnWrite).toHaveBeenCalledWith("file", ["f1"]);
+      expect(adapter.batchFindByType).toHaveBeenCalledWith("file", ["f1"], "subscription");
       expect(emitted[0]!.data.ops).toEqual([
         {
           op: "update",

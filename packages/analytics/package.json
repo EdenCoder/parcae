@@ -27,13 +27,13 @@
   "dependencies": {
     "@parcae/backend": "workspace:*",
     "@parcae/model": "workspace:*",
-    "knex": "^3.2.10"
+    "knex": "^3.3.0"
   },
   "devDependencies": {
-    "@types/node": "^25.9.3",
-    "tsup": "^8.5.1",
+    "@types/node": "^25.9.13",
+    "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "license": "MIT"
 }

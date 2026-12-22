@@ -10,6 +10,7 @@ import type { Operation } from "fast-json-patch";
 import { type QueryStep, type QueryChain, dateSafeClone, orderEmissionDisabled } from "@parcae/model";
 
 import { log } from "../logger";
+import type { BackendAdapter } from "../adapters/model";
 import type { Change } from "./change-bus";
 import { RefLoader } from "./ref-loader";
 import {
@@ -29,7 +30,7 @@ type DiffOp =
 
 type SanitizerUser = { id: string; [key: string]: unknown } | null;
 
-/** A changed row as stored: null once deleted, undefined when the adapter cannot read it. */
+/** A changed public row: null once deleted, undefined when the adapter cannot read it. */
 type ChangedRow = Record<string, unknown> | null | undefined;
 
 /** Wire envelope sent on `query:{hash}`. */
@@ -314,7 +315,7 @@ function dependencyPlan(
     hasOpaqueOrder,
     hasStableOrder: Boolean(orderClause) && !hasOpaqueOrder && parsedOrderFields.has("id"),
     orderFields,
-    admits: filterOf(steps),
+    admits: filterOf(steps, query.__modelClass?.privateFields),
   };
 }
 
@@ -323,14 +324,18 @@ function dependencyPlan(
  * predicates reach SQL as one AND group beside the scope, so a plain
  * equality, list or null step that rejects a row rejects it for the
  * query; an `orWhere` can admit what the others reject. Steps this
- * cannot read, and the scope, are left to the scoped one-row read.
+ * cannot read, including private fields, are left to the scoped SQL query.
  */
 function filterOf(
   steps: readonly QueryStep[] | undefined,
+  privateFields: readonly string[] = [],
 ): (row: Record<string, unknown>) => boolean {
   const tests: Array<(row: Record<string, unknown>) => boolean> = [];
   const column = (name: unknown): name is string =>
-    typeof name === "string" && name.length > 0 && !name.includes(".");
+    typeof name === "string" &&
+    name.length > 0 &&
+    !name.includes(".") &&
+    !privateFields.includes(name);
   const plain = (value: unknown): value is string | number =>
     typeof value === "string" || typeof value === "number";
   // A ref field is stored as its id; an expanded one carries it.
@@ -1214,14 +1219,14 @@ export class QuerySubscriptionManager {
     id: string,
   ): Promise<ChangedRow> {
     const adapter = this._queryAdapter(query);
-    if (!adapter?.batchFindByTypeOnWrite) return undefined;
+    if (!adapter?.batchFindByType) return undefined;
     try {
       let loader = this.admissionLoaders.get(adapter);
       if (!loader) {
         loader = new RefLoader(async (type, ids) => {
           await this.reevalSemaphore.acquire();
           try {
-            return await adapter.batchFindByTypeOnWrite!(type, ids);
+            return await adapter.batchFindByType(type, ids, "subscription");
           } finally {
             this.reevalSemaphore.release();
           }
@@ -1398,19 +1403,15 @@ export class QuerySubscriptionManager {
     // Change notifications have no request context. This loader belongs to
     // the refresh and reads the primary, as the root query does.
     const adapter = this._queryAdapter(query);
-    const batch = adapter?.batchFindByTypeOnWrite ?? adapter?.batchFindByType;
-    if (!batch) return;
-    const loader = new RefLoader((type, ids) => batch.call(adapter, type, ids));
+    if (!adapter?.batchFindByType) return;
+    const loader = new RefLoader((type, ids) =>
+      adapter.batchFindByType(type, ids, "subscription"),
+    );
     await hydrateExpansions(wireRows, expand, loader, user ?? undefined);
   }
 
-  private _queryAdapter(query: QueryChain<any>): {
-    batchFindByType?: (type: string, ids: string[]) => Promise<Map<string, any>>;
-    batchFindByTypeOnWrite?: (type: string, ids: string[]) => Promise<Map<string, any>>;
-    executeSubscriptionQuery?: (query: QueryChain<any>) => Promise<any[]>;
-    executeSubscriptionCount?: (query: QueryChain<any>) => Promise<number>;
-  } | null {
-    return (query as any).__adapter ?? null;
+  private _queryAdapter(query: QueryChain<any>): BackendAdapter | null {
+    return query.__adapter as BackendAdapter | null;
   }
 
   // ── Stats ──────────────────────────────────────────────────────────

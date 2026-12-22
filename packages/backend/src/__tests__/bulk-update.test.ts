@@ -171,6 +171,37 @@ describePostgres('QueryChain.update — bulk UPDATE terminal', () => {
     expect(rows[1].title).toBe('stuck two');
   });
 
+  it('selects its rows once however Postgres joins them', async () => {
+    const statements: { sql: string; bindings: any[] }[] = [];
+    const record = (query: any) => {
+      if (/update "jobs"/i.test(query.sql)) statements.push(query);
+    };
+    const matched = () => adapter.query(JobModel).whereIn('id', ['a', 'b']);
+    db.on('query', record);
+    await matched().update({ title: 'one patch' });
+    await matched().update([{ id: 'a', title: 'a patch a row' }]);
+    db.removeListener('query', record);
+    expect(statements).toHaveLength(2);
+
+    for (const { sql, bindings } of statements) {
+      // Without table statistics Postgres can choose nested loops, which rerun their inner side.
+      const plan = await db.transaction(async (trx) => {
+        for (const method of ['hashjoin', 'mergejoin', 'hashagg', 'sort', 'material'])
+          await trx.raw(`SET LOCAL enable_${method} = off`);
+        const { rows } = await trx.raw(
+          `EXPLAIN (ANALYZE, FORMAT JSON) ${sql.replace(/\$\d+/g, '?')}`,
+          bindings,
+        );
+        return rows[0]['QUERY PLAN'][0].Plan;
+      });
+      const selections = (node: any): number[] => [
+        ...(node['Node Type'] === 'LockRows' ? [node['Actual Loops']] : []),
+        ...(node.Plans ?? []).flatMap(selections),
+      ];
+      expect(selections(plan)).toEqual([1]);
+    }
+  });
+
   it('rejects system fields and empty patches', async () => {
     const chain = adapter.query(JobModel).where({ id: 'a' });
     await expect(chain.update({})).rejects.toThrow(/non-empty/);

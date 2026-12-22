@@ -22,18 +22,18 @@ const EMPTY_SNAPSHOT: LiveSnapshot<never> = {
  * fetch the store; enabled again, it draws what the store holds at once.
  */
 export function useLiveQuery<T extends LiveRow>(
-  store: LiveQueryStore<T>,
+  store: LiveQueryStore<T> | null | undefined,
   enabled = true,
 ): LiveSnapshot<T> {
   const [, redraw] = useState(0);
 
   useEffect(() => {
     "background only";
-    if (!enabled) return;
+    if (!enabled || !store) return;
     const update = () => redraw((count) => count + 1);
     update();
     return store.retain(update);
   }, [store, enabled]);
 
-  return enabled ? store.snapshot() : EMPTY_SNAPSHOT;
+  return enabled && store ? store.snapshot() : EMPTY_SNAPSHOT;
 }

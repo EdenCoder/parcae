@@ -775,7 +775,6 @@ export function createApp(config: AppConfig): ParcaeApp {
         name: envConfig.JOB_QUEUE_NAME || "parcae",
       });
       resources.queue = queue;
-      await queue.building;
       log.info("Queue ready");
 
       // Make queue + pubsub available globally via enqueue() and lock()
@@ -1152,48 +1151,11 @@ export function createApp(config: AppConfig): ParcaeApp {
       }
 
       // ── Step 15: Start per-job-name BullMQ workers ─────────────────
-      //
-      // Each registered job gets its own BullMQ queue, named by
-      // `queueNameFor` (percent-escaped, e.g. `parcae-post%3Aindex`).
-      // Workers subscribe to specific queues:
-      //
-      //   - RUN_JOBS=true    → subscribe to every registered job's queue
-      //   - RUN_JOBS=false   → don't subscribe to anything (enqueue still
-      //                        works; the queues just sit waiting)
-      //   - RUN_JOBS=a,b,c   → subscribe only to those job names. Useful
-      //                        for splitting workloads across worker
-      //                        fleets, or routing GPU-heavy jobs to a
-      //                        dedicated cluster.
-      //
-      // Per-job concurrency comes from `job(name, handler, { concurrency })`
-      // — each worker uses its own value, so total in-flight work is the
-      // SUM of opted-in concurrencies (not the max, which was the
-      // pre-change footgun).
-      //
-      // Hard cutover: no worker subscribes to the bare `defaultName` queue,
-      // so any jobs left there by pre-routing versions of @parcae/backend
-      // will be stranded. Operators upgrading across this boundary should
-      // drain the legacy queue (`bullmq` CLI / `redis-cli DEL bull:<name>`)
-      // before deploying.
       const registeredJobs = getJobs();
-      const wantsAnyJobs = flags.jobs !== false;
+      // Publish queue metadata even on processes that only enqueue work.
+      for (const job of registeredJobs) queue.forJob(job.name);
 
-      // Eagerly create the BullMQ queue for every registered job, even on
-      // processes that won't run a worker. This guarantees:
-      //   - the queue meta key exists in Redis with our standard defaults
-      //     (3 attempts, exponential backoff, retention windows)
-      //   - third-party consumers can subscribe immediately without
-      //     waiting for the first enqueue to spawn the queue lazily
-      //   - monitoring tools (Bull Board, Arena) see every known queue
-      // The bare `defaultName` queue stays uncreated by design — nothing
-      // routes there after the per-name cutover.
-      if (queue.get() && registeredJobs.length > 0) {
-        for (const jobEntry of registeredJobs) {
-          queue.get(queue.queueNameFor(jobEntry.name));
-        }
-      }
-
-      if (wantsAnyJobs && registeredJobs.length > 0 && queue.get()) {
+      if (flags.jobs !== false && registeredJobs.length && queue.getConnection()) {
         // Capture into a local so TS can narrow inside the closure below.
         const jobsFlag = flags.jobs;
 
@@ -1225,10 +1187,8 @@ export function createApp(config: AppConfig): ParcaeApp {
             skipped.push(jobEntry.name);
             continue;
           }
-          const concurrency = jobEntry.options?.concurrency ?? 1;
-          const queueName = queue.queueNameFor(jobEntry.name);
           queue.createWorker(
-            queueName,
+            jobEntry.name,
             async (bullJob, _token, signal) => {
               const finish = startDuration();
               let status: "completed" | "failed" = "failed";
@@ -1251,13 +1211,9 @@ export function createApp(config: AppConfig): ParcaeApp {
                 });
               }
             },
-            {
-              concurrency,
-              lockDuration: jobEntry.options?.lockDuration,
-              maxStalledCount: jobEntry.options?.maxStalledCount,
-            },
+            jobEntry.options,
           );
-          started.push({ name: jobEntry.name, concurrency });
+          started.push({ name: jobEntry.name, concurrency: jobEntry.options.concurrency ?? 1 });
         }
 
         if (started.length > 0) {
@@ -1284,7 +1240,7 @@ export function createApp(config: AppConfig): ParcaeApp {
           ),
         );
         if (orphanWarning) log.warn(orphanWarning);
-      } else if (!wantsAnyJobs && registeredJobs.length > 0) {
+      } else if (flags.jobs === false && registeredJobs.length > 0) {
         log.info(
           `Skipped starting BullMQ workers (RUN_JOBS=false) — ` +
             `${registeredJobs.length} job(s) discovered but unhandled by this process`,

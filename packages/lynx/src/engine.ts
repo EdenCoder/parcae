@@ -80,7 +80,7 @@ function makeEngine({ client: makeClient, auth, storage }: EngineConfig): (hooks
     ({ status, userId } = state);
     const ready = status === "anonymous" || status === "authenticated";
     each((hooks) => hooks.reset());
-    resetReads(ready, userId ?? null);
+    resetReads(ready);
     readWaiting();
     if (!ready) return;
     resetThisTurn = true;

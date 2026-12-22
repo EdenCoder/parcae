@@ -254,12 +254,9 @@ map to `io.to(room).emit(...)` / `io.to(socketId).emit(...)`.
 
 ### Expand hydration
 
-`_execQuery` executes the compiled query through `BackendAdapter.executeSubscriptionQuery()`
-on the primary, calls each model's `sanitize()`, and — when the subscription carried
-`.expand(...)` — builds an **ephemeral** `RefLoader` (refreshes fire
-outside any request scope, so `getRefLoader()` is unavailable) and runs `hydrateExpansions`
-through `batchFindByTypeOnWrite()` to inline linked rows. Initial cache reads and subsequent
-refreshes therefore share the same primary-consistent expansion path.
+Subscriptions read the root and its expanded rows from the primary. Each refresh
+uses a local `RefLoader` with `batchFindByType(type, ids, "subscription")`.
+Server code uses its own request loader for full records.
 
 ### Teardown
 

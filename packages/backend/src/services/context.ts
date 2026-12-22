@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Job, JobsOptions } from "bullmq";
+import type { BulkJobOptions, Job, JobsOptions } from "bullmq";
 import { log } from "../logger";
 /**
  * @parcae/backend — Global service context
@@ -12,7 +12,7 @@ import { log } from "../logger";
  * import { enqueue, lock } from "@parcae/backend";
  *
  * // Enqueue a job (deduped by jobId)
- * await enqueue("post:index", { postId: "abc" }, { jobId: "post:index:abc" });
+ * await enqueue("post:index", { postId: "abc" }, { jobId: "abc" });
  *
  * // Distributed lock
  * const unlock = await lock("resource:abc");
@@ -21,7 +21,6 @@ import { log } from "../logger";
  */
 
 import type { QueueService } from "./queue";
-import { addJobIfNotExists } from "./queue";
 import type { PubSub } from "./pubsub";
 import type { RefLoader } from "./ref-loader";
 import type { RuntimeFlags } from "../config";
@@ -151,93 +150,31 @@ export function getRuntimeFlags(): RuntimeFlags {
 
 // ─── enqueue() ───────────────────────────────────────────────────────────────
 
-export interface EnqueueOptions {
-  /** Unique job ID for deduplication. If a job with this ID is already queued/active, skip. */
-  jobId?: string;
-  /** BullMQ deduplication when no jobId is supplied. */
-  deduplication?: JobsOptions["deduplication"];
-  /** Max completed jobs to keep. Default: 100 */
-  removeOnComplete?: number | boolean;
-  /** Max failed jobs to keep. Default: 50 */
-  removeOnFail?: number | boolean;
-}
-
-/**
- * Enqueue a background job. Deduplicates by jobId if provided.
- *
- * Each job name maps to its own BullMQ queue (`${defaultName}:${name}`), so
- * workers can subscribe selectively (`RUN_JOBS=panel,image`) and external
- * consumers can pick up specific jobs without seeing unrelated work.
- *
- * ```typescript
- * import { enqueue } from "@parcae/backend";
- *
- * await enqueue("post:index", { postId: model.id });
- * await enqueue("post:index", { postId: model.id }, { jobId: `post:index:${model.id}` });
- * ```
- */
+/** BullMQ keeps a job ID until removal. Use deduplication for work that can repeat after completion. */
 export async function enqueue(
   name: string,
   data: any,
-  options: EnqueueOptions = {},
-): Promise<Job | false | null> {
-  if (!_queue) {
-    log.warn(
-      `[parcae] enqueue("${name}"): no queue configured (REDIS_URL not set)`,
-    );
-    return false;
-  }
-
-  // Route by job name into a dedicated queue. The bare `defaultName` queue
-  // is reserved for transitional legacy traffic — never enqueue there.
-  const queueName = _queue.queueNameFor(name);
-  const queue = _queue.get(queueName);
+  options: JobsOptions = {},
+): Promise<Job | false> {
+  const queue = _queue?.forJob(name);
   if (!queue) {
-    log.warn(`enqueue("${name}"): queue not available`);
+    log.warn(`[parcae] enqueue("${name}"): queue not available`);
     return false;
   }
-
-  if (options.jobId) {
-    return await addJobIfNotExists(queue, name, data, {
-      jobId: options.jobId.replace(/:/g, "."),
-      removeOnComplete: options.removeOnComplete,
-      removeOnFail: options.removeOnFail,
-    });
-  }
-
-  return await queue.add(name, data, {
-    deduplication: options.deduplication,
-    removeOnComplete: options.removeOnComplete ?? 100,
-    removeOnFail: options.removeOnFail ?? 50,
-  });
+  return queue.add(name, data, options);
 }
 
-/**
- * Enqueue one job name as a native BullMQ batch. Existing IDs, including retained
- * completed or failed jobs, remain unchanged. Use removal options when IDs must be reusable.
- */
 export async function enqueueMany(
   name: string,
-  items: readonly { data: any; options?: EnqueueOptions }[],
+  items: readonly { data: any; options?: BulkJobOptions }[],
 ): Promise<Job[]> {
   if (!items.length) return [];
-  const queue = _queue?.get(_queue.queueNameFor(name));
+  const queue = _queue?.forJob(name);
   if (!queue) {
     log.warn(`[parcae] enqueueMany("${name}"): queue not available`);
     return [];
   }
-  return queue.addBulk(
-    items.map(({ data, options = {} }) => ({
-      name,
-      data,
-      opts: {
-        ...options,
-        jobId: options.jobId?.replace(/:/g, "."),
-        removeOnComplete: options.removeOnComplete ?? 100,
-        removeOnFail: options.removeOnFail ?? 50,
-      },
-    })),
-  );
+  return queue.addBulk(items.map(({ data, options }) => ({ name, data, opts: options })));
 }
 
 // ─── lock() ──────────────────────────────────────────────────────────────────

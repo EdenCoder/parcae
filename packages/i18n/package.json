@@ -35,7 +35,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@lingui/core": "^6.4.0"
+    "@lingui/core": "^6.13.0"
   },
   "peerDependencies": {
     "@lingui/react": "^6.4.0",
@@ -54,13 +54,13 @@
     }
   },
   "devDependencies": {
-    "@lingui/react": "^6.4.0",
+    "@lingui/react": "^6.13.0",
     "@parcae/backend": "workspace:*",
-    "@types/react": "^19.2.17",
-    "react": "^19.2.7",
-    "tsup": "^8.5.1",
+    "@types/react": "19.3.4",
+    "react": "^19.3.1",
+    "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "license": "MIT"
 }

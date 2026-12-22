@@ -13,6 +13,7 @@ export type {
   LiveStatus,
 } from "./live-query";
 
+export type { InitialRows } from "./reads";
 export type { AnsweredRow, RowStorage, ServerRow, StoredList, StoredRow, StoredWrite } from "./rows";
 
 export { keep, refusalOf } from "./writes";

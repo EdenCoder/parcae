@@ -241,7 +241,7 @@ Auto-CRUD routes register at **priority 200** (`AUTO_CRUD_PRIORITY`); user route
 - **System fields** `id`, `createdAt`, `updatedAt`, `type` plus the model's `static readonlyFields` are stripped from POST/PUT bodies before mass-assignment (`stripReadonly`).
 - **PATCH** rejects the whole batch with **403** if any op's top-level column (first path segment) is system/readonly — fail loud rather than silently drop ops.
 - **Scope-create overrides merge last** (`{ ...strippedBody, ...scopeData }`), so a request body can't override ownership fields the scope injects (e.g. `user: ctx.user.id`).
-- Responses go through the model's `sanitize()` (which honours `static privateFields`).
+- Writes load full records. The default `sanitize()` applies `privateFields` and `publicJson` to each response.
 - `:id` lookups fall back to the `tmp` column (optimistic-create reconciliation), with the scope predicate applied to both lookups so `tmp` can't bypass access control.
 
 ### Scope Functions
@@ -430,7 +430,7 @@ would silently bypass every save hook, validation included.)
   data?,        // Raw request data (when applicable)
   user?,        // Authenticated user { id, ... } | null (from request AsyncLocalStorage)
   lock(key, ttl?),             // Distributed lock; ttl default 120000ms; returns async unlock()
-  enqueue(name, data, opts?),  // Queue a job; returns Job | null (deduped by jobId) | false (no REDIS_URL)
+  enqueue(name, data, opts?),  // Queue a job; returns Job | false (no REDIS_URL)
   onError(fn),                 // Register a LIFO compensating action (see below)
 }
 ```
@@ -479,10 +479,10 @@ job("dialogue:audio", handler, { concurrency: 24 });
 import { enqueue } from "@parcae/backend";
 
 await enqueue("post:index", { postId: "abc" });
-await enqueue("post:index", { postId: "abc" }, { jobId: "post:index:abc" }); // dedup
+await enqueue("post:index", { postId: "abc" }, { deduplication: { id: "abc" } });
 ```
 
-`enqueue` returns the BullMQ `Job`, `null` if deduped by `jobId`, or `false` if no queue is configured (`REDIS_URL` unset).
+`enqueue` returns a BullMQ `Job` or `false` if no queue is configured. Both enqueue functions pass options to BullMQ. A job ID stays reserved until the job is removed. To allow another run after completion or failure, use `deduplication`. To inspect a queue, call `getQueue()?.forJob(jobName)` with the registered name.
 
 ## Crons
 

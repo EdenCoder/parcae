@@ -113,16 +113,10 @@ export interface ModelConstructor<T = any> {
   updateReadonlyFields?:
     | readonly string[]
     | ((ctx: ScopeContext) => readonly string[]);
-  /**
-   * Field-level read protection. Listed columns are stripped from
-   * the default `sanitize()` projection so a column like
-   * `passwordHash` / `apiKey` / `inviteToken` doesn't leak through
-   * auto-CRUD GET endpoints.
-   *
-   * Subclasses that override `sanitize()` directly bypass this list.
-   * Default (empty) means every column is included.
-   */
+  /** Columns excluded from client reads and from full rows sent through sanitize(). */
   privateFields?: readonly string[];
+  /** Only these top-level keys of the named JSON objects are public. */
+  publicJson?: Readonly<Record<string, readonly string[]>>;
   /** Shapes a read may select by name; see `DerivedField`. */
   derivedFields?: Readonly<Record<string, DerivedField>>;
   __schema?: SchemaDefinition;
