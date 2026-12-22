@@ -1,8 +1,8 @@
 export { ParcaeProvider } from "./Provider";
 export { useParcae } from "./context";
 
-export { useQuery, useLive, prefetch } from "./useQuery";
-export type { Live, PrefetchOptions } from "./useQuery";
+export { useQuery, useLive, useRows, prefetch } from "./useQuery";
+export type { Live, Rows, PrefetchOptions } from "./useQuery";
 export { useModelAtomic, useModelsAtomic } from "./useModelAtomic";
 export { useApi } from "./useApi";
 export { useSocket } from "./useSocket";

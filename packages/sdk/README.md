@@ -205,7 +205,7 @@ function VideoPlayer({ block }: { block: Block }) {
 
 ### Signals
 
-`useLive(chain)` mounts a live query and returns its signals (`state`, `items`, `loading`, `version`) for stores and `computed`s. From `@parcae/sdk`: `field(row, path)` and `revision(row)` read rows as signals, `settled(source)` moves a signal once per settle window, and `keyed(make)` shares one value per key.
+`useLive(chain)` mounts a live query and returns its signals (`state`, `items`, `loading`, `version`) for stores and `computed`s. `useRows(from, values, column = "id")` is the rows of a model or chain whose `column` is one of `values`: the list keeps its rows while the values move, and fetches only the values it does not hold. From `@parcae/sdk`: `field(row, path)` and `revision(row)` read rows as signals, `settled(source)` moves a signal once per settle window, and `keyed(make)` shares one value per key.
 
 ### useApi
 
@@ -315,6 +315,7 @@ import {
   useParcae,
   useQuery,
   useLive,
+  useRows,
   prefetch,
   useModelAtomic,
   useModelsAtomic,

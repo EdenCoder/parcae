@@ -18,6 +18,7 @@ export default defineConfig({
     "better-auth/oauth2",
     "better-auth/plugins/bearer",
     "better-auth/plugins/generic-oauth",
+    "better-auth/plugins/device-authorization",
     "pg",
   ],
 });
