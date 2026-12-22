@@ -1760,7 +1760,8 @@ export class BackendAdapter implements ModelAdapter {
             `${table}.id`,
             this.write.select(this.write.raw("value->>'id'")).from('__parcae_changes'),
           );
-        const query = this.write(table).whereIn(`${table}.id`, idSubquery);
+        // The array is built once. Postgres can rerun a locking IN subquery for every row.
+        const query = this.write(table).whereRaw('?? = ANY(ARRAY(?))', [`${table}.id`, idSubquery]);
         if (!batch) return await query.update(rows[0]);
 
         // The table's composite type owns casts; key presence distinguishes
