@@ -1,7 +1,7 @@
 {
   "name": "@parcae/sdk",
   "version": "0.8.1",
-  "description": "Parcae SDK \u2014 client transport and React hooks for Parcae backends",
+  "description": "Parcae SDK — client transport and React hooks for Parcae backends",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,23 +31,23 @@
   },
   "dependencies": {
     "@parcae/model": "workspace:*",
-    "@preact/signals-core": "^1.14.3",
+    "@preact/signals-core": "^1.15.0",
     "compress-json": "^3.4.0",
     "eventemitter3": "^5.0.4",
     "pako": "^2.1.0",
     "short-unique-id": "^5.3.2",
-    "socket.io-client": "^4.8.3"
+    "socket.io-client": "^4.8.4"
   },
   "devDependencies": {
-    "@types/node": "^25.9.3",
+    "@types/node": "^25.9.13",
     "@types/pako": "^2.0.4",
-    "@types/react": "^19.2.17",
-    "@types/react-test-renderer": "^19.1.0",
-    "react": "^19.2.7",
-    "react-test-renderer": "^19.2.7",
-    "tsup": "^8.5.1",
+    "@types/react": "19.3.4",
+    "@types/react-test-renderer": "^19.3.1",
+    "react": "^19.3.1",
+    "react-test-renderer": "^19.3.1",
+    "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "peerDependencies": {
     "react": ">=18.0.0"

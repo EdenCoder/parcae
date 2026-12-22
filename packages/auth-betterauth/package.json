@@ -30,8 +30,8 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "better-auth": "^1.6.19",
-    "pg": "^8.21.0",
+    "better-auth": "^1.7.31",
+    "pg": "^8.23.1",
     "pluralize": "^8.0.0"
   },
   "peerDependencies": {
@@ -43,12 +43,12 @@
     "@parcae/backend": "workspace:*",
     "@parcae/model": "workspace:*",
     "@parcae/sdk": "workspace:*",
-    "@types/node": "^25.9.3",
-    "@types/pg": "^8.20.0",
+    "@types/node": "^25.9.13",
+    "@types/pg": "^8.23.1",
     "@types/pluralize": "^0.0.33",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "license": "MIT"
 }
