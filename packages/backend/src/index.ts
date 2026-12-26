@@ -168,7 +168,7 @@ export {
   effectFromMeta,
   effectLabel,
   ensureMetaTable,
-  extractRowCount,
+  rowCountOf,
   readMetaRows,
   sha256File,
   verifyChecksums,

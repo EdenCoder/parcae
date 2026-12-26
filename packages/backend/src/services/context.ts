@@ -1,25 +1,8 @@
+/** The services and the request that code reaches from anywhere: `enqueue`, `lock`, who asks. */
+
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BulkJobOptions, Job, JobsOptions } from "bullmq";
 import { log } from "../logger";
-/**
- * @parcae/backend — Global service context
- *
- * Populated by createApp() at startup. Provides access to queue, pubsub,
- * and lock from anywhere in the application.
- *
- * @example
- * ```typescript
- * import { enqueue, lock } from "@parcae/backend";
- *
- * // Enqueue a job (deduped by jobId)
- * await enqueue("post:index", { postId: "abc" }, { jobId: "abc" });
- *
- * // Distributed lock
- * const unlock = await lock("resource:abc");
- * try { ... } finally { await unlock(); }
- * ```
- */
-
 import type { QueueService } from "./queue";
 import type { PubSub } from "./pubsub";
 import type { RefLoader } from "./ref-loader";
@@ -29,15 +12,7 @@ import type { RuntimeFlags } from "../config";
 
 interface RequestContext {
   user: { id: string; [key: string]: any } | null;
-  /**
-   * Per-request batcher for `BackendAdapter.findById`. Created in
-   * `app.ts`'s per-request middleware so every `post.user` /
-   * `comment.author` ref access on the backend coalesces into a
-   * single `WHERE id IN (...)` lookup per type per microtask. Absent
-   * when no `app.start()`-installed middleware ran (background jobs,
-   * tests instantiating BackendAdapter directly) — `findById` then
-   * falls back to its direct per-id query. See `./ref-loader.ts`.
-   */
+  /** Reads the linked rows of one request together; absent in jobs and tests, which read one by one. */
   refLoader?: RefLoader | null;
 }
 
@@ -59,26 +34,11 @@ export function getRequestUser(): {
   return _requestContext.getStore()?.user ?? null;
 }
 
-/**
- * True when the caller is running inside a request scope — the Polka
- * middleware installed by `app.start()` wraps every HTTP request
- * (auto-CRUD routes and custom controllers alike), and the socket query
- * path wraps each batched entry.
- *
- * Useful to distinguish client-originated work from background work
- * (jobs, workers, boot sweeps, scripts) without threading a flag through
- * every call site.
- */
+/** Whether a client's request asked for this work. False in a job, a cron or a script. */
 export function isRequestContext(): boolean {
   return _requestContext.getStore() !== undefined;
 }
 
-/**
- * Get the request-scoped `RefLoader`, if any. Returns `null` when the
- * call is outside an `app.start()`-installed request scope (jobs,
- * tests). Consumers should fall through to direct queries on null —
- * the loader exists for batching, not correctness.
- */
 export function getRefLoader(): RefLoader | null {
   return _requestContext.getStore()?.refLoader ?? null;
 }
@@ -88,23 +48,13 @@ export function getRefLoader(): RefLoader | null {
 let _queue: QueueService | null = null;
 let _pubsub: PubSub | null = null;
 let _io: any = null;
-// Default: hooks run, server runs, jobs and crons do not. Mirrors
-// `resolveRuntimeFlags` defaults so adapter callers see sensible behaviour
-// if startup never ran (mainly: unit tests that instantiate BackendAdapter
-// directly).
-let _flags: RuntimeFlags = {
-  server: true,
-  hooks: true,
-  jobs: false,
-  crons: false,
-};
+/** What runs before a start decides it, as in a test of the adapter alone. */
+const DEFAULT_FLAGS: RuntimeFlags = { server: true, hooks: true, jobs: false, crons: false };
+let _flags = DEFAULT_FLAGS;
 
 /**
- * Install the service registry. createApp() calls this during start();
- * test harnesses that invoke controllers or jobs without an app install
- * in-process services here (`new QueueService()` + `new PubSub()`, no
- * Redis) so lock() has real single-process semantics instead of
- * throwing.
+ * createApp() calls this at start. A test that runs a job or a controller without an app gives it
+ * `new QueueService()` and `new PubSub()`; with no Redis they work in this process only.
  */
 export function _setServices(queue: QueueService, pubsub: PubSub): void {
   _queue = queue;
@@ -126,24 +76,10 @@ export function _clearServices(): void {
   _queue = null;
   _pubsub = null;
   _io = null;
-  _flags = {
-    server: true,
-    hooks: true,
-    jobs: false,
-    crons: false,
-  };
+  _flags = DEFAULT_FLAGS;
 }
 
-/**
- * Read the resolved per-process runtime flags.
- *
- * Returns the same object the framework consulted during startup. Useful
- * for code that needs to branch on `RUN_SERVER` / `RUN_HOOKS` / `RUN_JOBS`
- * outside of `app.ts` (e.g. the model adapter's hook dispatch).
- *
- * Defaults to `{ server: true, hooks: true, jobs: false }` if `createApp()`
- * hasn't run yet — keeps direct `BackendAdapter` instantiation in tests sane.
- */
+/** What this process runs: its server, hooks, jobs and crons. */
 export function getRuntimeFlags(): RuntimeFlags {
   return _flags;
 }

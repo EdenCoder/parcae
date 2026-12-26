@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import { prepareClientQuery } from "../services/query-subscription";
 import { projectForWire } from "../services/hydrate-expansions";
-import { QuerySubscriptionManager } from "../services/subscriptions";
+import { createTestManager } from "./subscription-test";
 import { createMockModel, createTestAdapter } from "./adapter-test";
 
 const Note = createMockModel(
@@ -34,7 +34,6 @@ function prepare(steps: unknown) {
     ModelClass: Note,
     scopeResult: {},
     rawSteps: steps,
-    modelByType: new Map([["note", Note]]),
     adapter,
   });
   return { prep, select: calls.find((call) => call.method === "select")?.args };
@@ -48,7 +47,7 @@ function query() {
       if (prop === "__modelType") return "note";
       if (prop === "find") return async () => [{ __data: row, sanitize: () => ({ ...row }) }];
       if (prop === "count") return async () => 1;
-      if (prop === "exec") return () => ({ toSQL: () => ({ sql: "SELECT id, title, body FROM notes", bindings: [] }) });
+      if (prop === "exec") return () => ({ _single: {}, toSQL: () => ({ sql: "SELECT id, title, body FROM notes", bindings: [] }) });
       if (prop === "clone") return () => chain;
       return () => chain;
     },
@@ -78,7 +77,7 @@ describe("derived fields", () => {
   });
 
   it("caches two picks of one field apart, and one pick in any order together", async () => {
-    const manager = new QuerySubscriptionManager(() => {}, { debounceMs: 0, maxWaitMs: 0 });
+    const manager = createTestManager(() => {}, { debounceMs: 0, maxWaitMs: 0 });
     const subscribe = (socketId: string, args: string[]) =>
       manager.subscribe({ socketId, query: query(), selection: prepare([{ method: "select", args }]).prep.selection });
     const text = await subscribe("s1", ["parts.text"]);

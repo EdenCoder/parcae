@@ -34,7 +34,6 @@ describe("async HTTP handlers", () => {
     vi.spyOn(log, "error").mockImplementation(() => {});
     const server = createServer_({
       config: { TRUSTED_ORIGINS: "" } as any,
-      version: "v1",
     });
     server.polka.get(
       "/reject",
@@ -59,7 +58,6 @@ describe("async HTTP handlers", () => {
   it("closes a server that never reached listen", async () => {
     const server = createServer_({
       config: { TRUSTED_ORIGINS: "" } as any,
-      version: "v1",
     });
     await expect(shutdownResources(server)).resolves.toBeUndefined();
   });
@@ -67,7 +65,6 @@ describe("async HTTP handlers", () => {
   it("preserves explicit next() middleware semantics", async () => {
     const server = createServer_({
       config: { TRUSTED_ORIGINS: "" } as any,
-      version: "v1",
     });
     server.polka.get(
       "/next",

@@ -1,131 +1,71 @@
 /**
- * SessionMachine — *Who is this user?*
- *
- * Identity-only. The session represents the authenticated principal
- * carrying the current token. Its lifetime is the *token's* lifetime,
- * not the transport's. A TCP blip never mutates session state.
- *
- * States:
- *   - `pending`        — initial; no handshake has resolved yet
- *   - `anonymous`      — handshake confirmed no user (no token / rejected)
- *   - `authenticated`  — handshake confirmed `userId`
- *   - `terminated`    — explicit sign-out; the SDK refuses further work
- *                       on this session. (The Provider can hand the
- *                       hook layer a fresh client for a new sign-in.)
- *
- * Transitions are driven by exactly three callers:
- *   - the transport's `hello` ack (one-time at connect / reconnect)
- *   - the auth adapter's `onChange` (token rotation, login, logout)
- *   - `terminate()` (explicit sign-out)
- *
- * No other code path is allowed to mutate session state. In
- * particular: socket connect / disconnect / error do not touch it.
+ * Who the user is. The server's answer to a `hello` decides it, and an explicit sign-out ends it.
+ * A dropped connection says nothing about it.
  */
 import { log } from "./log";
 
 export type SessionStatus =
+  /** No `hello` has an answer yet. */
   | "pending"
   | "anonymous"
   | "authenticated"
+  /** Signed out for good: this client asks nothing more. */
   | "terminated";
 
 export interface SessionState {
-  status: SessionStatus;
-  userId: string | null;
-  /** Monotonic counter — bumped on every state change. */
-  version: number;
+  readonly status: SessionStatus;
+  readonly userId: string | null;
+  /** Counts the changes. */
+  readonly version: number;
 }
 
 export class SessionMachine {
-  public state: SessionState = {
-    status: "pending",
-    userId: null,
-    version: 0,
-  };
+  state: SessionState = { status: "pending", userId: null, version: 0 };
+  /** Resolves when the session leaves `pending`. */
+  ready: Promise<void>;
 
-  /** Resolves the first time the session leaves `pending`. */
-  public ready: Promise<void>;
-
-  private _resolveReady: (() => void) | null = null;
-  private _listeners = new Set<() => void>();
+  private _isReady!: () => void;
+  private readonly _listeners = new Set<() => void>();
 
   constructor() {
-    this.ready = new Promise<void>((r) => {
-      this._resolveReady = r;
-    });
+    this.ready = this._wait();
   }
 
-  /** Subscribe to state changes. Returns unsubscribe. */
-  subscribe(fn: () => void): () => void {
-    this._listeners.add(fn);
-    return () => {
-      this._listeners.delete(fn);
-    };
-  }
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this._listeners.add(listener);
+    return () => void this._listeners.delete(listener);
+  };
 
-  /**
-   * Authoritative result of a hello / token handshake. The caller
-   * (transport / Provider) hands us the userId the server confirmed
-   * — or `null` if the server said no.
-   */
+  /** The user that the server confirmed; null for nobody. */
   resolve(userId: string | null): void {
     if (this.state.status === "terminated") return;
-
-    const prev = this.state.userId;
-    const nextStatus: SessionStatus = userId ? "authenticated" : "anonymous";
-
-    // No-op when the result confirms what we already knew. Avoids
-    // spurious notifies that would re-render every subscriber.
-    if (this.state.status === nextStatus && prev === userId) return;
-
-    this.state.status = nextStatus;
-    this.state.userId = userId;
-    this.state.version++;
-    log.debug(
-      userId ? `session: authenticated ${userId}` : "session: anonymous",
-    );
-    this._fireReady();
-    this._notify();
+    const status = userId ? "authenticated" : "anonymous";
+    if (this.state.status !== status || this.state.userId !== userId) this._set(status, userId);
   }
 
-  /**
-   * Explicit sign-out. The token is dead regardless of socket
-   * state. After this the SDK refuses further auth-touching work.
-   */
   terminate(): void {
-    if (this.state.status === "terminated") return;
-    this.state.status = "terminated";
-    this.state.userId = null;
-    this.state.version++;
-    log.debug("session: terminated");
-    this._fireReady();
-    this._notify();
+    if (this.state.status !== "terminated") this._set("terminated", null);
   }
 
-  /** @internal — exposed for diagnostics. */
+  /** The identity is about to change, and the next `hello` says to whom. */
   reset(): void {
     if (this.state.status === "pending") return;
-    this.state.status = "pending";
-    this.state.userId = null;
-    this.state.version++;
-    this.ready = new Promise<void>((r) => {
-      this._resolveReady = r;
-    });
-    this._notify();
+    this.ready = this._wait();
+    this._set("pending", null);
   }
 
-  private _fireReady(): void {
-    this._resolveReady?.();
-    this._resolveReady = null;
+  private _wait(): Promise<void> {
+    return new Promise((resolve) => (this._isReady = resolve));
   }
 
-  private _notify(): void {
-    // Copy first and isolate each listener: one throwing app listener
-    // must not stop the Provider's cache-purge listener from running
-    // at a session boundary.
-    for (const fn of [...this._listeners]) {
+  private _set(status: SessionStatus, userId: string | null): void {
+    this.state = { status, userId, version: this.state.version + 1 };
+    log.debug(`session: ${status}${userId ? ` ${userId}` : ""}`);
+    if (status !== "pending") this._isReady();
+    // One listener that throws must not keep the others from dropping the last person's rows.
+    for (const listener of [...this._listeners]) {
       try {
-        fn();
+        listener();
       } catch (error) {
         log.warn("session listener threw", error);
       }

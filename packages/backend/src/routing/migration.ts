@@ -237,13 +237,6 @@ export function clearMigrations(): void {
 
 // ─── Registration ────────────────────────────────────────────────────────────
 
-function parseArgs(
-  args: [MigrationHandler] | [MigrationOptions, MigrationHandler],
-): { options: MigrationOptions; handler: MigrationHandler } {
-  if (args.length === 1) return { options: {}, handler: args[0] };
-  return { options: args[0], handler: args[1] };
-}
-
 /**
  * Register a schema/data migration.
  *
@@ -263,7 +256,7 @@ export function migration(
   name: string,
   ...args: [MigrationHandler] | [MigrationOptions, MigrationHandler]
 ): MigrationEntry {
-  if (typeof name !== "string" || name.trim() === "") {
+  if (name.trim() === "") {
     throw new Error("[parcae/migration] name must be a non-empty string");
   }
   if (name !== name.trim()) {
@@ -275,31 +268,7 @@ export function migration(
     throw new Error(`[parcae/migration] duplicate migration name: "${name}"`);
   }
 
-  const { options, handler } = parseArgs(args);
-  if (typeof handler !== "function") {
-    throw new Error(
-      `[parcae/migration] "${name}": handler must be a function`,
-    );
-  }
-  if (options.down !== undefined && typeof options.down !== "function") {
-    throw new Error(
-      `[parcae/migration] "${name}": options.down must be a function`,
-    );
-  }
-  if (
-    options.description !== undefined &&
-    typeof options.description !== "string"
-  ) {
-    throw new Error(
-      `[parcae/migration] "${name}": options.description must be a string`,
-    );
-  }
-  if (options.ticket !== undefined && typeof options.ticket !== "string") {
-    throw new Error(
-      `[parcae/migration] "${name}": options.ticket must be a string`,
-    );
-  }
-
+  const [options, handler] = args.length === 1 ? [{}, args[0]] : args;
   const entry: MigrationEntry = {
     name,
     up: handler,

@@ -29,7 +29,7 @@ const onUncaught = (err: unknown) => {
 
 beforeAll(async () => {
   process.on("uncaughtException", onUncaught);
-  ctx = createServer_({ config: {} as Config, version: "v1" });
+  ctx = createServer_({ config: {} as Config });
   ctx.polka.post("/hook", (_req: any, res: any) => {
     res.statusCode = 200;
     res.end("ok");

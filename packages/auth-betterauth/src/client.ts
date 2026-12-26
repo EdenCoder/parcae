@@ -1,30 +1,16 @@
 /**
- * @parcae/auth-betterauth — Client adapter
- *
- * Usage (eager, recommended — starts the session read at module
- * evaluation so the token is ready by the time React mounts):
+ * Better Auth's session, as Parcae asks for it.
  *
  * ```tsx
- * import { betterAuth } from "@parcae/auth-betterauth/client";
- *
+ * // At module level, so the first read starts before React renders.
  * const auth = betterAuth({ baseUrl: process.env.NEXT_PUBLIC_API_URL });
  *
  * <ParcaeProvider url={baseUrl} auth={auth}>
  * ```
  *
- * Usage (lazy — ParcaeProvider calls `init()` from its useEffect):
- *
- * ```tsx
- * const auth = betterAuth();
- *
- * <ParcaeProvider url="..." auth={auth}>
- * ```
- *
- * Better Auth's `session` atom owns the session. Once watched it reads
- * `/get-session`, and reads it again after every auth-mutating call, on
- * focus, back online, and when another tab broadcasts a change. The
- * adapter watches it for its whole life and takes the token from it, so
- * Parcae and the app's `useSession` share one read.
+ * Better Auth's `session` atom owns the session. Once watched it reads `/get-session`, and reads it
+ * again after every call that changes it, on focus, back online, and when another tab says so. The
+ * adapter watches it for its whole life, so Parcae and the app's `useSession` share one read.
  */
 
 import { createAuthClient } from 'better-auth/react';
@@ -34,7 +20,9 @@ type Client = ReturnType<typeof createAuthClient>;
 
 interface Session {
   data: { session?: { token?: string | null } | null } | null;
+  error?: { status?: number } | null;
   isPending: boolean;
+  refetch(): Promise<unknown>;
 }
 
 interface SessionAtom {
@@ -43,88 +31,74 @@ interface SessionAtom {
 }
 
 export interface BetterAuthOptions {
-  /**
-   * Backend base URL. When provided, the adapter calls `init()`
-   * immediately, which starts the first `/get-session` read from module
-   * evaluation — typically before React renders the Provider.
-   *
-   * Omit to defer initialisation until `ParcaeProvider` calls `init()`.
-   */
+  /** The API. Without it the first read waits for `ParcaeProvider` to mount. */
   baseUrl?: string;
-
   /**
-   * Pre-constructed Better Auth client. Pass this when your app already
-   * holds a singleton `createAuthClient()` instance (e.g. for direct
-   * sign-in/sign-out UI calls) so the adapter shares the *same* client.
-   *
-   * Sharing is critical: every `createAuthClient()` call creates its own
-   * `session` atom. If the UI calls `signOut()` on one client and the
-   * adapter watches a different client, the adapter never sees the
-   * change and Parcae's session machine stays stuck.
-   *
-   * When `client` is provided, `baseUrl` is ignored (the client already
-   * has its own base URL configured).
+   * The app's own Better Auth client, with its own base URL. Pass it when the app signs people in or
+   * out itself: each client has its own `session` atom, and the adapter hears only the one it watches.
    */
   client?: Client;
 }
 
-const tokenOf = (value: Session): string | null => value.data?.session?.token ?? null;
+const tokenOf = ({ data }: Session): string | null => data?.session?.token ?? null;
 
-export function betterAuth(opts: BetterAuthOptions = {}): AuthClientAdapter {
-  let client: Client | null = opts.client ?? null;
+/** A read that failed before any landed does not say that nobody is signed in. A 401 does. */
+const isUnknown = ({ data, error }: Session): boolean => !data && !!error && error.status !== 401;
+
+function settled(atom: SessionAtom): Promise<Session> {
+  const now = atom.get();
+  if (!now.isPending) return Promise.resolve(now);
+  return new Promise((resolve) => {
+    const stop = atom.listen((value) => {
+      if (value.isPending) return;
+      stop();
+      resolve(value);
+    });
+  });
+}
+
+export function betterAuth({ baseUrl, client }: BetterAuthOptions = {}): AuthClientAdapter {
   let session: SessionAtom | null = null;
-  // The last settled token. `undefined` until the first settled read —
-  // distinct from `null`, a confirmed anonymous session — so that read
-  // sets the baseline instead of reporting a sign-in or a sign-out.
-  let lastToken: string | null | undefined = undefined;
+  /** Undefined until the session is known, so the first read reports no change. */
+  let lastToken: string | null | undefined;
   const callbacks = new Set<(token: string | null) => void>();
 
-  const start = (baseUrl?: string): void => {
-    if (!client && baseUrl) {
-      client = createAuthClient({ baseURL: baseUrl, basePath: '/v1/auth' });
-    }
-    // The server renders without a session, and a watched atom would
-    // start Better Auth's focus and broadcast managers there.
+  const start = (url?: string): void => {
+    if (!client && url) client = createAuthClient({ baseURL: url, basePath: '/v1/auth' });
+    // A server render has no session, and a watched atom would start Better Auth's timers there.
     if (!client || session || typeof window === 'undefined') return;
     // boundary: Better Auth types `$store.atoms` as a loose record.
     session = (client.$store.atoms as unknown as { session: SessionAtom }).session;
     const now = session.get();
-    if (!now.isPending) lastToken = tokenOf(now);
-    // Never released: the adapter lives as long as the app. A failed
-    // read keeps the last data, so only a read that proves a change
-    // reaches the callbacks.
+    if (!now.isPending && !isUnknown(now)) lastToken = tokenOf(now);
     session.listen((value) => {
-      if (value.isPending) return;
+      if (value.isPending || isUnknown(value)) return;
       const token = tokenOf(value);
       if (token === lastToken) return;
-      const baselining = lastToken === undefined;
+      const isFirst = lastToken === undefined;
       lastToken = token;
-      if (baselining) return;
-      for (const callback of [...callbacks]) callback(token);
+      if (!isFirst) for (const callback of [...callbacks]) callback(token);
     });
   };
 
-  start(opts.baseUrl);
+  start(baseUrl);
 
   return {
-    // Idempotent — an eager adapter already watches its client.
     init: start,
 
-    getToken(): Promise<string | null> {
-      const atom = session;
-      if (!atom) return Promise.resolve(null);
-      const now = atom.get();
-      if (!now.isPending) return Promise.resolve(tokenOf(now));
-      return new Promise((resolve) => {
-        const stop = atom.listen((value) => {
-          if (value.isPending) return;
-          stop();
-          resolve(tokenOf(value));
-        });
-      });
+    /** Throws when the session cannot be read, and the client says hello again later. */
+    async getToken() {
+      if (!session) return null;
+      let now = await settled(session);
+      if (isUnknown(now)) {
+        await now.refetch();
+        now = await settled(session);
+      }
+      if (isUnknown(now)) throw new Error('Cannot read the session', { cause: now.error });
+      return tokenOf(now);
     },
 
-    onChange(callback: (token: string | null) => void): () => void {
+    onChange(callback) {
       callbacks.add(callback);
       return () => {
         callbacks.delete(callback);

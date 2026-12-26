@@ -1,28 +1,16 @@
 /**
- * Authorization fingerprint of a JWT: its payload minus the volatile
- * timestamp claims. Two tokens with the same fingerprint grant the same
- * access (same subject, org, role, session), differing only in when they
- * were minted. Auth providers with short-lived JWTs rotate tokens
- * continuously; the fingerprint lets the Provider tell a pure rotation
- * (nothing to do: live sockets authenticate at hello, and every future
- * handshake re-reads the resolver) apart from an authorization change
- * (identity, org, or role moved: the tree must close until the server
- * confirms the new context).
- *
- * Opaque, non-JWT tokens return null, which callers must treat as "cannot
- * compare" and take the full reconciliation path.
+ * What a token lets its holder do. A provider with short-lived tokens gives out new ones all the
+ * time; when their claims match, nothing changed for the session. A token that is no JWT cannot be
+ * compared, and gives null.
  */
 
-// fva is Clerk's factor-verification age in minutes: a default claim on v2
-// session tokens that ticks upward every minute, so it changes across pure
-// rotations exactly like the timestamp claims do.
+/** Claims that move with every new token. `fva` is Clerk's age of the last sign-in, in minutes. */
 const VOLATILE_CLAIMS = new Set(["iat", "exp", "nbf", "jti", "fva"]);
 
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/** Dependency-free base64url decode; Buffer/atob availability varies across
- * the runtimes this SDK ships to (Node, browsers, Hermes). */
+/** Not every runtime of this SDK has `Buffer` or `atob`. */
 function base64UrlDecode(segment: string): string | null {
   const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
   let bits = 0;
@@ -44,7 +32,7 @@ function base64UrlDecode(segment: string): string | null {
     }
   }
   try {
-    // Byte string to UTF-8: portable without TextDecoder.
+    // The bytes are UTF-8.
     return decodeURIComponent(escape(bytes));
   } catch {
     return null;
@@ -64,8 +52,6 @@ function canonicalize(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** The token's payload minus the volatile claims, or null when the token is
- * not a decodable JWT object. */
 export function _authorizationClaims(
   token: string,
 ): Record<string, unknown> | null {
@@ -93,19 +79,7 @@ export function _authorizationClaims(
   );
 }
 
-export function _fingerprintAuthorizationClaims(
-  claims: Record<string, unknown>,
-): string {
-  return canonicalize(claims);
-}
-
-export function _authorizationClaimsFingerprint(token: string): string | null {
-  const claims = _authorizationClaims(token);
-  return claims === null ? null : canonicalize(claims);
-}
-
-/** Top-level claim names whose values differ between two claim sets. Names
- * only, never values: claims can carry identifying data and this feeds logs. */
+/** Names only: a claim can identify a person, and this goes to the log. */
 export function _differingClaimNames(
   previous: Record<string, unknown>,
   next: Record<string, unknown>,

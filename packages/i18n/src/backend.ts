@@ -1,4 +1,4 @@
-import { notFound, route } from "@parcae/backend";
+import { route } from "@parcae/backend";
 import type { RouteOptions } from "@parcae/backend";
 import {
   detectLocale,
@@ -38,7 +38,7 @@ export function registerI18nRoutes<TLocale extends string>(
   route.get(
     joinRoutePath(path, ":locale"),
     async (req: any, res: any) => {
-      const resolution = resolveLocale(readParam(req, "locale"), config);
+      const resolution = resolveLocale(req.params.locale, config);
       await sendMessages(res, config, resolution.locale, options, false);
     },
     routeOptions,
@@ -52,25 +52,7 @@ async function sendMessages<TLocale extends string>(
   options: I18nRoutesOptions,
   negotiated: boolean,
 ): Promise<void> {
-  try {
-    const messages = await config.loadMessages(locale);
-    sendLocaleJson(res, locale, messages, options, negotiated);
-  } catch {
-    notFound(res, "locale");
-  }
-}
-
-function readParam(req: any, name: string): string {
-  return String(req.params?.[name] ?? "").trim();
-}
-
-function sendLocaleJson(
-  res: any,
-  locale: string,
-  body: unknown,
-  options: I18nRoutesOptions,
-  negotiated: boolean,
-): void {
+  const messages = await config.loadMessages(locale);
   res.writeHead(200, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control":
@@ -87,7 +69,7 @@ function sendLocaleJson(
       ].join(", "),
     }),
   });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(messages));
 }
 
 function normalizeRoutePath(path: string): string {

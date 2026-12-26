@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
 import {
   createServer_,
-  log,
   type AuthSetupContext,
   type Config,
 } from "@parcae/backend";
@@ -30,6 +29,7 @@ vi.mock("svix", () => ({
   },
 }));
 
+import { TokenVerificationError } from "@clerk/backend/errors";
 import { clerk } from "../index.js";
 
 const config = {
@@ -120,18 +120,50 @@ describe("clerk server adapter", () => {
     });
   });
 
-  it("denies a session when local provisioning fails", async () => {
-    mocks.getUser.mockRejectedValue(new Error("Clerk unavailable"));
-    // The adapter is SUPPOSED to log here — provisioning failing is a
-    // real incident in production. Own the log rather than letting it
-    // leak to stderr, where a deliberate error path reads as a broken
-    // build for every workspace that merely has this package in it.
-    const logged = vi.spyOn(log, "error").mockImplementation(() => {});
+  it("calls nobody signed out when it cannot tell", async () => {
     const auth = clerk(config);
     await auth.setup(setupContext());
+    const refused = (reason: string) =>
+      mocks.verifyToken.mockRejectedValueOnce(new TokenVerificationError({ reason, message: reason }));
 
+    refused("token-expired");
     await expect(auth.resolveToken("token")).resolves.toBeNull();
-    expect(logged).toHaveBeenCalledOnce();
+    refused("jwk-remote-failed-to-load");
+    await expect(auth.resolveToken("token")).rejects.toThrow("jwk-remote-failed-to-load");
+    mocks.getUser.mockRejectedValue(new Error("Clerk unavailable"));
+    await expect(auth.resolveToken("token")).rejects.toThrow("Clerk unavailable");
+  });
+
+  it("reads a changed user from Clerk, as a webhook names the fields another way", async () => {
+    mocks.verifyWebhook.mockReturnValue({
+      type: "user.updated",
+      data: { id: "user_1", first_name: "Ada", email_addresses: [] },
+    });
+    mocks.getUser.mockResolvedValue({
+      firstName: "Ada",
+      lastName: "Lovelace",
+      primaryEmailAddressId: "e1",
+      emailAddresses: [{ id: "e1", emailAddress: "ada@example.com" }],
+      imageUrl: "https://example.com/ada.png",
+    });
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1", name: "Before" });
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+    await auth.routes?.handler(
+      {
+        rawBody: Buffer.from("{}"),
+        headers: { "svix-id": "id", "svix-timestamp": "time", "svix-signature": "signature" },
+      },
+      createResponse().res,
+    );
+
+    expect(ctx.rows.get("user_1")).toEqual({
+      id: "user_1",
+      name: "Ada Lovelace",
+      email: "ada@example.com",
+      image: "https://example.com/ada.png",
+    });
   });
 
   it("deduplicates concurrent local provisioning", async () => {
@@ -223,7 +255,7 @@ describe("clerk server adapter", () => {
     });
     const auth = clerk({ ...config, webhookSecret: "whsec_test" });
     await auth.setup(setupContext());
-    const server = createServer_({ config: {} as Config, version: "test" });
+    const server = createServer_({ config: {} as Config });
     server.polka.all(
       `${auth.routes!.basePath}/*`,
       auth.routes!.handler,

@@ -27,6 +27,7 @@
  */
 
 import { createClerkClient, verifyToken } from "@clerk/backend";
+import { TokenVerificationError } from "@clerk/backend/errors";
 import {
   log,
   type AuthAdapter,
@@ -38,7 +39,6 @@ import type { ModelConstructor } from "@parcae/model";
 import { Webhook } from "svix";
 
 const CLERK_TOMBSTONE_TABLE = "parcae_clerk_user_tombstone";
-const DELETED_USER = Symbol("deleted-user");
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -80,6 +80,12 @@ function defaultMapUser(clerkUser: any): Record<string, any> {
     email: primaryEmail?.emailAddress ?? "",
     image: clerkUser.imageUrl ?? "",
   };
+}
+
+/** The token itself is at fault. Any other failure, such as keys that do not load, says nothing about it. */
+function isBadToken(err: unknown): boolean {
+  if (!(err instanceof TokenVerificationError)) return false;
+  return err.reason.startsWith("token-") || err.reason === "jwk-kid-mismatch";
 }
 
 // ─── clerk() — factory function ──────────────────────────────────────────────
@@ -165,52 +171,27 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     return instance;
   }
 
-  // ── Proxy: ensure local User exists for a Clerk user ID ──────────
+  // ── The local User of a Clerk user ───────────────────────────────
 
-  async function ensureLocalUser(clerkUserId: string): Promise<any> {
+  /** The local user, or null once deleted. A new or `changed` one is read from Clerk, which knows it as it is now. */
+  async function localUserOf(id: string, { changed = false } = {}): Promise<any> {
     const localUserModel = userModel;
     const localAdapter = adapter;
     if (!localUserModel || !localAdapter) return null;
 
-    return serializeUser(clerkUserId, async () => {
-      if (deletedUsers.has(clerkUserId)) return null;
+    return serializeUser(id, async () => {
+      const unlessDeleted = (work: () => Promise<any>) =>
+        withDatabaseUserLock(localAdapter, id, async (trx) =>
+          deletedUsers.has(id) || (await hasDeletionTombstone(trx, id)) ? null : work(),
+        );
+      const known = await unlessDeleted(async () =>
+        (await localAdapter.findById(localUserModel, id)) ?? undefined);
+      if (known === null || (known && !changed)) return known;
 
-      const current = await withDatabaseUserLock(
-        localAdapter,
-        clerkUserId,
-        async (trx) => {
-          if (await hasDeletionTombstone(trx, clerkUserId)) {
-            return DELETED_USER;
-          }
-          return localAdapter.findById(localUserModel, clerkUserId);
-        },
-      );
-      if (current === DELETED_USER) return null;
-      if (current) return current;
-
-      const clerkUser = await clerkClient.users.getUser(clerkUserId);
-      if (deletedUsers.has(clerkUserId)) return null;
-      const userData = mapUser(clerkUser);
-
-      const provisioned = await withDatabaseUserLock(
-        localAdapter,
-        clerkUserId,
-        async (trx) => {
-          if (
-            deletedUsers.has(clerkUserId) ||
-            await hasDeletionTombstone(trx, clerkUserId)
-          ) {
-            return null;
-          }
-          return upsertLocalUser(
-            localUserModel,
-            localAdapter,
-            clerkUserId,
-            userData,
-          );
-        },
-      );
-      return deletedUsers.has(clerkUserId) ? null : provisioned;
+      const userData = mapUser(await clerkClient.users.getUser(id));
+      const saved = await unlessDeleted(() =>
+        upsertLocalUser(localUserModel, localAdapter, id, userData));
+      return deletedUsers.has(id) ? null : saved;
     });
   }
 
@@ -225,23 +206,13 @@ export function clerk(config: ClerkConfig): AuthAdapter {
         secretKey: config.secretKey,
         authorizedParties: config.authorizedParties,
       });
-    } catch {
-      return null;
+    } catch (err) {
+      if (isBadToken(err)) return null;
+      throw err;
     }
 
     const userId = payload.sub;
-    if (!userId) return null;
-
-    try {
-      const localUser = await ensureLocalUser(userId);
-      if (!localUser) return null;
-    } catch (err) {
-      log.error(
-        `[parcae/auth-clerk] Failed to provision local user ${userId}:`,
-        err,
-      );
-      return null;
-    }
+    if (!userId || !(await localUserOf(userId))) return null;
 
     // Extract org context from Clerk JWT.
     // Clerk uses `o.id` for org ID in the JWT payload (not `org_id`).
@@ -362,28 +333,9 @@ export function clerk(config: ClerkConfig): AuthAdapter {
             try {
               switch (event.type) {
                 case "user.created":
-                case "user.updated": {
-                  if (!userModel || !adapter) break;
-                  const clerkUser = event.data;
-                  const userData = mapUser(clerkUser);
-                  await serializeUser(clerkUser.id, async () => {
-                    if (deletedUsers.has(clerkUser.id)) return;
-                    await withDatabaseUserLock(
-                      adapter!,
-                      clerkUser.id,
-                      async (trx) => {
-                        if (await hasDeletionTombstone(trx, clerkUser.id)) return;
-                        await upsertLocalUser(
-                          userModel!,
-                          adapter!,
-                          clerkUser.id,
-                          userData,
-                        );
-                      },
-                    );
-                  });
+                case "user.updated":
+                  await localUserOf(event.data.id, { changed: true });
                   break;
-                }
 
                 case "user.deleted": {
                   if (!userModel || !adapter) break;
@@ -442,8 +394,6 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     },
   };
 }
-
-export default clerk;
 export type {
   AuthAdapter,
   AuthSession,

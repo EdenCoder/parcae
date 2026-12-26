@@ -196,9 +196,8 @@ describe("scope.fields — through a ref (dot-notation)", () => {
     // `_buildQuery` ref-hops with no policy argument. Trusted code must
     // not inherit a restriction meant for client replay.
     expect(() =>
-      (adapter as any)._rewriteRefDotNotation(
+      (adapter as any)._refFilter(
         { method: "where", args: ["author.email", "x"] },
-        ["author.email", "x"],
         PostModel.__schema,
       ),
     ).not.toThrow();
@@ -216,7 +215,6 @@ describe("scope.fields — aggregate columns", () => {
         ModelClass: UserModel,
         scopeResult: {},
         rawSteps: [],
-        modelByType: new Map([["user", UserModel]]),
         adapter,
         ctx,
       });
@@ -234,7 +232,6 @@ describe("scope.fields — aggregate columns", () => {
       ModelClass: Open,
       scopeResult: {},
       rawSteps: [],
-      modelByType: new Map([["open", Open]]),
       adapter,
       ctx: ANON,
     });

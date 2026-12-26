@@ -104,9 +104,8 @@ Source: `packages/sdk/src/transports/socket.ts` (exported as `SocketTransport`)
 - **All requests `await helloReady`** before going out, guaranteeing the socket is
   authenticated first. `helloReady` resolves once and stays resolved until the next
   reconnect kicks a fresh handshake.
-- If `getToken()` throws, the handshake aborts and re-throws — the session stays
-  `pending` (a failed token read is treated as transient infra failure, **not** as an
-  anonymous session, to avoid 403 storms).
+- When `getToken()` throws, the session stays `pending` and the client says hello again later. A
+  token it cannot read does not mean that nobody is signed in.
 - **RPC**: emits `"call"` with `(id, METHOD, "/<version><path>", data)`, where `id` is a
   10-char ShortId. Response lands on the `id` event.
 - **Response decode**: the socket connects with `query: { answers: "json" }`, so an
@@ -137,13 +136,16 @@ interface ResyncEntry {
   key: string;
   modelType: string;
   steps: unknown[];
-  queryHash?: string | null;   // last-known hash; server can skip unchanged subs
+  subscribe?: boolean;           // false reads once, with no subscription
+  have?: Record<string, string>; // rowVersion of each row held; the answer then leaves those out
 }
 interface ResyncResult {
   key: string;
-  hash: string;
-  items: any[];
+  hash: string | null;
+  items: any[];                  // with `ids`, only the rows that `have` lacked
   totalCount: number;
+  ids?: string[];                // every id, in order
+  error?: string;                // why this entry has no answer
 }
 ```
 
@@ -155,7 +157,6 @@ Wire shape: emits `"resync"` with `{ queries: entries }`, acks `{ results }`. Re
 Source: `packages/sdk/src/session-machine.ts`
 
 *Who is this user?* Identity-only. Lifetime is the token's lifetime, not the socket's.
-Plain listener `Set` + monotonic `version` — **no Valtio**.
 
 ```typescript
 type SessionStatus = "pending" | "anonymous" | "authenticated" | "terminated";
@@ -172,7 +173,7 @@ class SessionMachine {
   subscribe(fn: () => void): () => void;
   resolve(userId: string | null): void;  // → "authenticated" (userId) or "anonymous" (null)
   terminate(): void;                       // → "terminated" (explicit sign-out)
-  reset(): void;                           // → "pending" (internal/diagnostic; re-arms ready)
+  reset(): void;                           // → "pending", and `ready` waits again
 }
 ```
 
@@ -189,7 +190,7 @@ class SessionMachine {
 
 Source: `packages/sdk/src/connection-machine.ts`
 
-*Is the wire usable right now?* Pure transport-state. No identity, no Valtio.
+*Is the wire usable right now?* It knows nothing of who is signed in.
 
 ```typescript
 type ConnectionStatus = "idle" | "connecting" | "connected" | "disconnected";
@@ -270,9 +271,6 @@ There is **no** `transport` prop. The Provider:
 - Builds `getToken` from the `auth` adapter (`auth.init(url)` then `auth.getToken()`), or
   uses a `() => null` no-op when no adapter is given, and creates the client via
   `createClient` (or uses the `client` prop directly).
-- **The session-lifecycle effect below only runs when an `auth` adapter is supplied**
-  (`if (!auth) return`). With `auth` omitted (anonymous), `onReady` never fires and none of
-  the `onChange` routing or cache-purge happens.
 - Fires `onReady(client)` exactly once, the first time `session.status` leaves
   `"pending"`.
 - Subscribes to `auth.onChange`: non-null token → `refreshSession()`, null →
@@ -296,7 +294,10 @@ const { items, loading, error, total, refetch } = useQuery(
 ```typescript
 function useQuery<T>(
   chain: QueryChain<T> | null | undefined,
-  options?: { poll?: number },   // drift-refetch interval ms; default 60_000, 0 disables
+  options?: {
+    poll?: number;       // read again this often, in ms; default 0, never
+    subscribe?: boolean; // false reads once, with no live updates; default true
+  },
 ): UseQueryResult<T>;
 
 interface UseQueryResult<T> {
@@ -312,8 +313,7 @@ interface UseQueryResult<T> {
 ```
 
 **The default `.limit(25)` footgun.** The **backend** injects a default `.limit(25)` when
-the client query specifies no `.limit()` (source:
-`packages/backend/src/adapters/model.ts`, `DEFAULT_LIMIT = 25`). List / calendar / grid
+the client query specifies no `.limit()`. List / calendar / grid
 views that omit a limit **silently truncate to 25 rows**. Always pass an explicit
 `.limit(N)` for views that need more, or narrow with filters. `.limit(0)` is **not**
 unlimited — the backend sanitizes it to `Math.max(0 || 25, 1)` = 25, i.e. it falls back
@@ -362,9 +362,8 @@ at 10,000 as a safety net).
 **Skip / conditional:** pass `null`/`undefined` to skip:
 `useQuery(userId ? Post.where({ user: userId }) : null)`.
 
-**Polling:** `poll` is a drift-detection refetch interval (default `60_000` ms, `0`
-disables). It pauses while the tab is hidden (`visibilitychange`) or the transport is
-disconnected, and resumes/ticks immediately when the tab becomes visible.
+**Polling:** `poll` reads the query again every so many ms, 0 (never) by default. It waits while the
+tab is hidden or the connection is down, and reads at once when the tab shows again.
 
 **Optimistic helpers:** `addOptimistic(item)` inserts a local instance (assigning a `tmp`
 id) that is reconciled away when the matching server `add` arrives;
@@ -388,7 +387,7 @@ function prefetch<T>(
 Builds the same `modelType:userId:JSON(steps)` cache key, takes a ref on the entry, and
 resolves once the first fetch settles. Throws if the chain has no `__modelType`.
 
-### useApi / useSDK
+### useApi
 
 Source: `packages/sdk/src/react/useApi.ts`
 
@@ -399,15 +398,11 @@ const result = await get("/settings");
 const created = await post("/posts", { title: "Hello" });
 ```
 
-```tsx
-const client = useSDK(); // raw ParcaeClient instance (alias for useParcae())
-```
-
 ### useSession / useConnection
 
 Source: `packages/sdk/src/react/useSession.ts`, `useConnection.ts`
 
-The modern, split state hooks. Each re-renders only on its own machine's transitions.
+Each re-renders only on its own machine's transitions.
 
 ```tsx
 const { status, userId } = useSession();
@@ -415,18 +410,6 @@ const { status, userId } = useSession();
 
 const { status, isConnected, lastError, lastConnectedAt } = useConnection();
 // status: "idle" | "connecting" | "connected" | "disconnected"
-```
-
-### useConnectionStatus (legacy)
-
-Source: `packages/sdk/src/react/useApi.ts`
-
-Combined snapshot kept for legacy call sites. Prefer `useSession()` / `useConnection()`.
-Note the field is `sessionStatus`, not `authStatus`.
-
-```tsx
-const { isConnected, sessionStatus } = useConnectionStatus();
-// sessionStatus: "pending" | "anonymous" | "authenticated" | "terminated"
 ```
 
 ### useModelAtomic / useModelsAtomic and signals
@@ -508,7 +491,7 @@ import { Authenticated, Unauthenticated, SessionLoading } from "@parcae/sdk/reac
 <SessionLoading>Connecting…</SessionLoading>
 ```
 
-Each gate reads `useSession()` (the `SessionMachine` status, **not** Valtio) and accepts
+Each gate reads `useSession()` and accepts
 a `fallback` prop (default `null`):
 
 | Component        | Renders `children` when status is | else renders `fallback` |
@@ -516,5 +499,3 @@ a `fallback` prop (default `null`):
 | `Authenticated`  | `"authenticated"`                 | `fallback`              |
 | `Unauthenticated`| `"anonymous"`                     | `fallback`              |
 | `SessionLoading` | `"pending"`                       | `fallback`              |
-
-The export is `SessionLoading` (there is no `AuthLoading`).

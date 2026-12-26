@@ -6,12 +6,8 @@ import { createClient } from "../client";
 import type { ParcaeClient, ClientConfig } from "../client";
 import type { AuthClientAdapter } from "../auth-adapter";
 import { ParcaeContext } from "./context";
-import { _onResyncRequired, _purgeCacheForUser } from "./useQuery";
-import {
-  _authorizationClaims,
-  _differingClaimNames,
-  _fingerprintAuthorizationClaims,
-} from "../token-claims";
+import { _onResyncRequired, purgeCacheForUser } from "./useQuery";
+import { _authorizationClaims, _differingClaimNames } from "../token-claims";
 import { log } from "../log";
 
 export interface ParcaeProviderProps {
@@ -23,34 +19,15 @@ export interface ParcaeProviderProps {
   auth?: AuthClientAdapter;
   version?: string;
   /**
-   * Bind this client's adapter as the default for every Model class —
-   * the frontend equivalent of the backend's `Model.use(adapter)` in
-   * createApp(). Static factories (`Project.create(...)`, terminal
-   * query methods on unbound classes) then work anywhere in the tree.
-   * Default `true`.
-   *
-   * The first mounted provider wins; a concurrent provider with a
-   * different client skips silently. Explicit `client.bind(Model)`
-   * and `useQuery` chain rebinding still take precedence for
-   * multi-client apps — pass `false` there to opt out entirely.
+   * Give every Model class this client's adapter, so `Project.create(…)` works anywhere in the tree.
+   * The first provider wins. `false` for an app with more than one client. Default `true`.
    */
   bindAdapter?: boolean;
-  /**
-   * socket.io transports list. Defaults to `["websocket"]`. Pass
-   * `["polling"]` on runtimes without a WebSocket global.
-   */
+  /** socket.io transports. Default `["websocket"]`; `["polling"]` where there is no WebSocket. */
   transports?: ("websocket" | "polling")[];
-  /**
-   * Extra headers attached to the socket handshake. Applied in Node
-   * and React Native; browsers ignore them for WebSocket transport.
-   * Pass a stable (module-level) reference: a fresh object per
-   * render creates a fresh client.
-   */
+  /** Headers of the socket handshake; a browser sends none. A new object each render makes a new client. */
   extraHeaders?: Record<string, string>;
-  /**
-   * Transport watchdog stale threshold in ms; `0` disables it.
-   * Forwarded to the owned client's transport (url form only).
-   */
+  /** See `SocketTransportConfig`. */
   watchdogStaleMs?: number;
   children: React.ReactNode;
   onReady?: (client: ParcaeClient) => void;
@@ -78,17 +55,12 @@ const ClientProvider: React.FC<ClientProviderProps> = ({
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
-  // ── Default model adapter ───────────────────────────────────────
-  // One global default per realm: the first provider to mount binds
-  // the base Model class, which every subclass resolves through the
-  // prototype walk in getBoundAdapter(). A second concurrent provider
-  // finds the binding already set and leaves it alone.
+  // The first provider that mounts gives every Model class its adapter.
   useEffect(() => {
     if (!bindAdapter || Model.hasAdapter()) return;
     Model.use(client.adapter);
   }, [bindAdapter, client]);
 
-  // ── Session lifecycle ───────────────────────────────────────────
   useEffect(() => {
     let lastUserId: string | null = client.session.state.userId;
     let lastStatus = client.session.state.status;
@@ -114,12 +86,7 @@ const ClientProvider: React.FC<ClientProviderProps> = ({
         lastStatus !== "pending" &&
         (nowUserId !== lastUserId || nowStatus !== lastStatus)
       ) {
-        // Passing the next identity lets the cache pool the
-        // anonymous → authenticated handoff (public data only) so
-        // mounted queries keep their items while they refetch,
-        // instead of flashing skeletons. Every other transition
-        // disposes outright — scoped data never crosses identities.
-        _purgeCacheForUser(client, lastUserId, nowUserId);
+        purgeCacheForUser(client, lastUserId, nowUserId);
       }
       lastUserId = nowUserId;
       lastStatus = nowStatus;
@@ -132,59 +99,32 @@ const ClientProvider: React.FC<ClientProviderProps> = ({
     };
   }, [client]);
 
-  // ── Optional auth adapter ────────────────────────────────────────
   useEffect(() => {
     if (!auth) return;
     auth.init(url || "");
     return auth.onChange((token) => {
       if (token !== null) {
-        // A rotation that changes no authorization claim needs no session
-        // work: the socket session authenticated at hello and every future
-        // handshake re-reads the resolver. Refreshing anyway re-runs the
-        // handshake and resyncs every mounted subscription, and short-lived
-        // JWTs rotate continuously, so that lands on a timer.
-        //
-        // The baseline is the token the server actually validated, never an
-        // out-of-band resolver read: a fresher read can carry an
-        // authorization change the server has not confirmed, and comparing
-        // against it would swallow that change's corrective onChange.
+        // The server already checked a token with these claims, so a new one changes nothing now, and
+        // the next `hello` reads it. Compare with the token the server confirmed: a fresher one can
+        // carry a change that the server has not seen.
         if (client.session.state.status === "authenticated") {
-          const confirmedToken = client._lastConfirmedToken?.() ?? null;
-          const confirmed =
-            confirmedToken === null
-              ? null
-              : _authorizationClaims(confirmedToken);
+          const confirmed = _authorizationClaims(client._lastConfirmedToken?.() ?? "");
           const next = _authorizationClaims(token);
-          if (confirmed !== null && next !== null) {
-            if (
-              _fingerprintAuthorizationClaims(next) ===
-              _fingerprintAuthorizationClaims(confirmed)
-            ) {
-              log.debug("rotation: authorization unchanged, skipping hello");
-              return;
-            }
-            log.debug(
-              `rotation: claims changed (${_differingClaimNames(
-                confirmed,
-                next,
-              ).join(",")}), reconciling`,
-            );
+          if (confirmed && next) {
+            const changed = _differingClaimNames(confirmed, next);
+            if (!changed.length) return;
+            log.debug(`rotation: claims changed (${changed.join(",")}), reconciling`);
           }
         }
         client.refreshSession().catch(() => {});
         return;
       }
-      // A null token is only a sign-out if there was a signed-in
-      // session to lose. Terminating an anonymous (or still-pending)
-      // one is a dead end — `terminate()` is sticky, `useQuery` stops
-      // building keys, and every mounted query reports "loaded, zero
-      // rows" for the rest of the page's life.
+      // Only a signed-in session can sign out: a terminated one never reads again.
       if (client.session.state.status !== "authenticated") return;
       client.terminateSession().catch(() => {});
     });
   }, [auth, client, url]);
 
-  // ── Resync on reconnect ─────────────────────────────────────────
   useEffect(() => {
     const onResync = () => _onResyncRequired(client);
     client.on("resync-required", onResync);
@@ -193,7 +133,6 @@ const ClientProvider: React.FC<ClientProviderProps> = ({
     };
   }, [client]);
 
-  // ── Error forwarding ────────────────────────────────────────────
   useEffect(() => {
     const onErr = (err: Error) => onErrorRef.current?.(err);
     client.on("error", onErr);

@@ -29,7 +29,13 @@ export async function createI18n<TLocale extends string>(
   config: ParcaeI18nConfig<TLocale>,
   requestedLocale?: string | null,
 ): Promise<ParcaeI18nContext<TLocale>> {
-  const resolution = resolveLocale(requestedLocale, config);
+  return contextOf(config, resolveLocale(requestedLocale, config));
+}
+
+async function contextOf<TLocale extends string>(
+  config: ParcaeI18nConfig<TLocale>,
+  resolution: LocaleResolution<TLocale>,
+): Promise<ParcaeI18nContext<TLocale>> {
   const i18n = setupI18n({ missing: config.missing });
   await activateLocale(i18n, config, resolution.locale);
   return { ...resolution, i18n };
@@ -139,23 +145,20 @@ export function createI18nMiddleware<TLocale extends string>(
     next: (err?: unknown) => void,
   ): Promise<void> {
     try {
-      const resolution = detectLocale(req, config, options);
-      const i18n = setupI18n({ missing: config.missing });
-      await activateLocale(i18n, config, resolution.locale);
-
-      const context: ParcaeI18nContext<TLocale> = { ...resolution, i18n };
-      req.locale = resolution.locale;
+      const context = await contextOf(config, detectLocale(req, config, options));
+      const { locale, i18n } = context;
+      req.locale = locale;
       req.i18n = i18n;
       if (assignContext) req.i18nContext = context;
 
       if (res?.locals) {
-        res.locals.locale = resolution.locale;
+        res.locals.locale = locale;
         res.locals.i18n = i18n;
         if (assignContext) res.locals.i18nContext = context;
       }
 
       if (contentLanguage && typeof res?.setHeader === "function") {
-        res.setHeader("Content-Language", resolution.locale);
+        res.setHeader("Content-Language", locale);
       }
 
       next();
@@ -171,10 +174,7 @@ export async function withI18n<TLocale extends string, TResult>(
   handler: (ctx: ParcaeI18nContext<TLocale>) => MaybePromise<TResult>,
   options?: LocaleDetectionOptions,
 ): Promise<TResult> {
-  const resolution = detectLocale(input, config, options);
-  const i18n = setupI18n({ missing: config.missing });
-  await activateLocale(i18n, config, resolution.locale);
-  return handler({ ...resolution, i18n });
+  return handler(await contextOf(config, detectLocale(input, config, options)));
 }
 
 function isPromiseLike<T>(value: MaybePromise<T>): value is Promise<T> {

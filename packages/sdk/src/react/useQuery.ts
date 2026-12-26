@@ -38,21 +38,9 @@ interface QueryChain<T> {
 }
 
 interface UseQueryOptions {
-  /**
-   * Drift-detection refetch interval, in ms. Pauses while the tab is
-   * hidden or the transport is disconnected. Default 0, which never
-   * polls.
-   */
+  /** Read again this often, in ms, while the tab shows and the connection holds. Default 0: never. */
   poll?: number;
-  /**
-   * When `false`, the query is treated as static: no server-side
-   * `QuerySubscriptionManager` registration, no `client.subscribe`
-   * listener for `query:${hash}` ops. The find request carries
-   * `__subscribe: false` and the response omits `__queryHash`. On
-   * reconnect, static entries are re-fetched (no subscription
-   * registered server-side). Orthogonal to `poll` — set both for a
-   * poll-driven refresh without realtime push. Default `true`.
-   */
+  /** `false` reads once, with no live updates. A reconnect reads it again. Default `true`. */
   subscribe?: boolean;
 }
 
@@ -106,35 +94,16 @@ interface CacheEntry {
   client: ParcaeClient;
   retryCount: number;
   retryTimer: ReturnType<typeof setTimeout> | null;
-  /**
-   * A fetch or resync has successfully answered this entry at least
-   * once. Zero rows is an answer, so `items.length` cannot stand in for
-   * this: `reconcile` returns the previous array when neither length
-   * changed, which leaves a legitimately-empty result pointing at the
-   * shared `EMPTY` sentinel and indistinguishable from never-fetched.
-   */
+  /** The server has answered at least once; no rows is an answer too. */
   loaded: boolean;
   fetchPromise: Promise<void> | null;
-  /**
-   * A batched `resync` covering this entry is in flight. Set alongside
-   * the generation bump in `_onResyncRequired`, which supersedes any
-   * running `doFetch` — so between those two points the resync is the
-   * only thing that can settle the entry, and the mount effect must not
-   * race a second fetch against it.
-   */
+  /** A resync is reading this entry, so a mount must not start another read. */
   resyncPending: boolean;
   generation: number;
   pollConsumers: Map<symbol, number>;
   pollTimer: ReturnType<typeof setTimeout> | null;
   isPollInitial: boolean;
   opsListeners: Set<(ops: QueryOp[]) => void>;
-  /**
-   * `false` when this entry was created from a `{ subscribe: false }`
-   * call site. Captured at entry creation (and baked into the cache
-   * key, so static and dynamic mounts of the same chain don't share
-   * an entry). `doFetch` injects `__subscribe: false` on the wire and
-   * `_onResyncRequired` skips re-registering a subscription.
-   */
   subscribe: boolean;
 }
 
@@ -144,9 +113,6 @@ const QUERY_STUCK_MS = 10_000;
 const EMPTY: any[] = [];
 const INITIAL_STATE: QueryState = { items: EMPTY, loading: true, error: null, total: 0, version: 0 };
 
-/**
- * Drop this client's entries for the identity that just ended.
- */
 function getCache(client: ParcaeClient): Map<string, CacheEntry> {
   let cache = caches.get(client);
   if (!cache) {
@@ -166,16 +132,25 @@ function getCache(client: ParcaeClient): Map<string, CacheEntry> {
   return cache;
 }
 
-function disposeEntry(entry: CacheEntry, error?: Error): void {
+function clearRetry(entry: CacheEntry): void {
+  if (entry.retryTimer) clearTimeout(entry.retryTimer);
+  entry.retryTimer = null;
+}
+
+/** End what works on the entry; its rows stay. */
+function stop(entry: CacheEntry): void {
   entry.generation++;
   detachSubscription(entry);
+  clearRetry(entry);
   if (entry.gcTimer) clearTimeout(entry.gcTimer);
-  if (entry.retryTimer) clearTimeout(entry.retryTimer);
   if (entry.pollTimer) clearTimeout(entry.pollTimer);
   entry.gcTimer = null;
-  entry.retryTimer = null;
   entry.pollTimer = null;
   entry.fetchPromise = null;
+}
+
+function disposeEntry(entry: CacheEntry, error?: Error): void {
+  stop(entry);
   if (error) {
     entry.error = error;
     entry.loading = false;
@@ -185,18 +160,9 @@ function disposeEntry(entry: CacheEntry, error?: Error): void {
 
 // ── Identity handoff ────────────────────────────────────────────────
 //
-// On sign-in (anonymous → authenticated) every cache key re-keys
-// because the userId is baked into it. Purging the old entries
-// outright sends every mounted `useQuery` back to `loading: true`
-// with empty items — the whole UI flashes skeletons. The anonymous
-// data is public, though, so the old entries are retired into a
-// short-lived pool keyed WITHOUT the identity segment; a fresh entry
-// created for the same model+steps seeds itself from the pool and
-// refetches in the background (stale-while-revalidate).
-//
-// Only the anonymous → authenticated direction is pooled: scoped
-// data must never seed another identity's view, so sign-out and
-// account switches still dispose + refetch from scratch.
+// A key holds the user's id, so a sign-in gives every query a new entry. What an anonymous visitor
+// saw is public, so for a short while the new entries start with those rows and read again behind
+// them. A sign-out or a change of account starts empty: one person's rows never seed another's.
 
 interface StaleEntry {
   entry: CacheEntry;
@@ -206,17 +172,10 @@ interface StaleEntry {
 let stalePools = new WeakMap<ParcaeClient, Map<string, StaleEntry>>();
 const STALE_TTL = 30_000;
 
-/**
- * Cache key minus its identity segment — `model:user:steps` becomes
- * `model:*:steps`. Model types never contain `:`; the steps JSON sits
- * after the second colon and is preserved verbatim (including the
- * `:nosub` suffix), so static and dynamic variants never cross-seed.
- */
+/** `model:user:steps` → `model:*:steps`. A model type holds no `:`. */
 function stripIdentity(key: string): string {
-  const first = key.indexOf(":");
-  const second = key.indexOf(":", first + 1);
-  if (first < 0 || second < 0) return key;
-  return `${key.slice(0, first)}:*${key.slice(second)}`;
+  const [type, , ...rest] = key.split(":");
+  return [type, "*", ...rest].join(":");
 }
 
 function retireToStalePool(client: ParcaeClient, entry: CacheEntry): void {
@@ -225,16 +184,7 @@ function retireToStalePool(client: ParcaeClient, entry: CacheEntry): void {
     pool = new Map();
     stalePools.set(client, pool);
   }
-  // Detach live resources but keep the data for seeding.
-  entry.generation++;
-  detachSubscription(entry);
-  if (entry.gcTimer) clearTimeout(entry.gcTimer);
-  if (entry.retryTimer) clearTimeout(entry.retryTimer);
-  if (entry.pollTimer) clearTimeout(entry.pollTimer);
-  entry.gcTimer = null;
-  entry.retryTimer = null;
-  entry.pollTimer = null;
-  entry.fetchPromise = null;
+  stop(entry);
 
   const poolKey = stripIdentity(entry.key);
   const existing = pool.get(poolKey);
@@ -261,7 +211,8 @@ function takeStaleSeed(client: ParcaeClient, key: string): CacheEntry | null {
   return stale.entry;
 }
 
-function purgeCacheForUser(
+/** End the entries of the person who just left. */
+export function purgeCacheForUser(
   client: ParcaeClient,
   prevUserId: string | null,
   nextUserId?: string | null,
@@ -278,10 +229,9 @@ function purgeCacheForUser(
   }
 }
 
-const MAX_RETRIES = 3;
 const RETRY_DELAYS = [1_000, 3_000, 10_000];
 
-export function getMergedItems(entry: CacheEntry): any[] {
+function getMergedItems(entry: CacheEntry): any[] {
   if (entry.optimistic.length === 0) {
     if (entry.mergedItems !== entry.items) {
       entry.mergedItems = entry.items;
@@ -313,17 +263,11 @@ export function getMergedItems(entry: CacheEntry): any[] {
 function getOrCreate(
   client: ParcaeClient,
   key: string,
-  subscribe?: boolean,
+  subscribe = true,
 ): CacheEntry {
   const cache = getCache(client);
   let e = cache.get(key);
   if (!e) {
-    // Derive from the key suffix when not passed explicitly. Lets
-    // `addOptimistic` / `refetch` / `__test.fetch` callers stay
-    // ignorant of the subscribe contract — the key already encodes
-    // it (see `buildKey`'s `:nosub` suffix). Prevents a GC'd entry
-    // from being re-created with the wrong mode.
-    const resolved = subscribe ?? !key.endsWith(":nosub");
     e = {
       key,
       items: EMPTY,
@@ -352,12 +296,8 @@ function getOrCreate(
       pollTimer: null,
       isPollInitial: true,
       opsListeners: new Set(),
-      subscribe: resolved,
+      subscribe,
     };
-    // Seed from the identity handoff pool (anonymous → authenticated
-    // sign-in): keep rendering the previous public data while the
-    // mount effect refetches against the new identity, instead of
-    // flashing every list back to skeletons.
     const stale = takeStaleSeed(client, key);
     if (stale && stale.items.length > 0) {
       e.items = stale.items;
@@ -407,10 +347,7 @@ function collectLater(e: CacheEntry): void {
 function release(e: CacheEntry): void {
   e.refs--;
   if (e.refs > 0) return;
-  if (e.retryTimer) {
-    clearTimeout(e.retryTimer);
-    e.retryTimer = null;
-  }
+  clearRetry(e);
   collectLater(e);
 }
 
@@ -572,16 +509,7 @@ function applyOps(
   }
 
   if (!hasRemoves && !hasAdds) {
-    // Update-only frame. The models in the array merged the patch in
-    // place, so the array keeps its identity and field readers wake
-    // through each row's own signals (`field` / `useModelAtomic`).
-    //
-    // `changed: true` still bumps `entry.version`, which replaces the
-    // entry's state, so every `useQuery` caller of this entry renders
-    // again. That's deliberate: consumers rendering row fields straight
-    // off `items` (`items.map(i => i.title)`) stay live without a field
-    // read. The cost is one container render per server re-eval window,
-    // bounded by the backend's debounce and `Model.realtime` overrides.
+    // The rows took the patch in place. The entry still moves, for readers that read plain fields.
     return { items, changed: true };
   }
 
@@ -769,14 +697,7 @@ function attachSubscription(
   });
 }
 
-/**
- * Give up on retrying, and say so in the entry. A caller that leaves
- * `loading` true here strands the entry: nothing is in flight, nothing
- * is scheduled, and every consumer renders a skeleton that no code path
- * will ever resolve. `recoverResyncEntry` pins `loading` true on an
- * authorization boundary and then lands right here whenever the last
- * subscriber has already unmounted.
- */
+/** Nothing works on the entry any more, so it must not say that it loads. */
 function abandonRetry(entry: CacheEntry): void {
   if (!entry.loading) return;
   entry.loading = false;
@@ -786,12 +707,9 @@ function abandonRetry(entry: CacheEntry): void {
 function scheduleRetry(key: string, entry: CacheEntry): void {
   // A timer already armed IS the scheduled work — leave `loading` alone.
   if (entry.retryTimer) return;
-  if (entry.retryCount >= MAX_RETRIES) return abandonRetry(entry);
-  if (!entry.chain) return abandonRetry(entry);
-  if (entry.refs <= 0) return abandonRetry(entry);
+  const delay = RETRY_DELAYS[entry.retryCount];
+  if (delay === undefined || !entry.chain || entry.refs <= 0) return abandonRetry(entry);
 
-  const delay =
-    RETRY_DELAYS[Math.min(entry.retryCount, RETRY_DELAYS.length - 1)]!;
   entry.retryTimer = setTimeout(() => {
     entry.retryTimer = null;
     if (entry.refs <= 0 || !entry.chain || !isLive(entry)) return;
@@ -800,12 +718,7 @@ function scheduleRetry(key: string, entry: CacheEntry): void {
   }, delay);
 }
 
-/**
- * A resync the server refused because the session that computed it is
- * no longer the socket's session. Rows on screen may predate the
- * current authorization. The strings are the shared wire contract in
- * `SESSION_BOUNDARY_ERRORS`; never match on ad-hoc literals here.
- */
+/** The session that asked is over, so the rows on screen may be more than the next one may see. */
 function isAuthorizationBoundaryError(error: Error): boolean {
   return (
     error.message.includes(SESSION_BOUNDARY_ERRORS.notReconciled) ||
@@ -813,28 +726,20 @@ function isAuthorizationBoundaryError(error: Error): boolean {
   );
 }
 
-/**
- * A resync outraced by a newer hello on the same socket. Identity
- * changes purge the cache through the session listener, so by the time
- * this fires the entry either belongs to the still-current user or is
- * already disposed — blanking it flashed clinical lists to skeletons
- * on every pure token rotation. Keep the rows and refetch immediately
- * so a same-user authorization downgrade is corrected within one round
- * trip rather than rendered indefinitely.
- */
+/** A newer `hello` came first. Another person's entries are gone already, so this one is read again at once. */
 function isSupersededResyncError(error: Error): boolean {
   return error.message.includes(SESSION_BOUNDARY_ERRORS.changed);
 }
 
+/** Rows the server refuses go at once; after any other fault they stay until the retry answers. */
 function recoverResyncEntry(
   cacheKey: string,
   entry: CacheEntry,
   error: Error,
+  isRefused = isAuthorizationBoundaryError(error),
 ): void {
   detachSubscription(entry);
-  if (isAuthorizationBoundaryError(error)) {
-    // Fail closed: rows fetched under the prior authorization must not
-    // stay rendered while the retry refetches under the new one.
+  if (isRefused) {
     if (entry.items.length > 0) {
       entry.items = [];
       entry.version++;
@@ -842,9 +747,6 @@ function recoverResyncEntry(
     entry.loaded = false;
     entry.loading = true;
   }
-  // Otherwise stale-while-revalidate: keep the last good items on
-  // screen while the retry refetches and reconciles. Blanking the
-  // entry on a reconnect hiccup flashed every list back to skeletons.
   entry.error = error;
   notify(entry);
   entry.retryCount = 0;
@@ -871,24 +773,14 @@ function doFetch(
 
   if (!entry.loaded) entry.loading = true;
   entry.error = null;
-  // This fetch is now the thing that settles the entry. Any resync
-  // claim is superseded by the generation bump below, and its handlers
-  // will skip this entry — so the claim must not outlive them.
   entry.resyncPending = false;
   notify(entry);
 
   const boundChain = bindChainToClient(chain, client);
   entry.chain = boundChain;
   let fetchChain: QueryChain<any> = boundChain;
-  if (opts.force && typeof fetchChain.withForceRefresh === "function") {
-    fetchChain = fetchChain.withForceRefresh();
-  }
-  if (
-    entry.subscribe === false &&
-    typeof fetchChain.withSubscribe === "function"
-  ) {
-    fetchChain = fetchChain.withSubscribe(false);
-  }
+  if (opts.force) fetchChain = fetchChain.withForceRefresh?.() ?? fetchChain;
+  if (!entry.subscribe) fetchChain = fetchChain.withSubscribe?.(false) ?? fetchChain;
 
   const generation = ++entry.generation;
   let request!: Promise<void>;
@@ -909,11 +801,7 @@ function doFetch(
           entry.version++;
         }
       }
-      if (entry.retryTimer) {
-        clearTimeout(entry.retryTimer);
-        entry.retryTimer = null;
-      }
-
+      clearRetry(entry);
       if (hash) attachSubscription(entry, hash, boundChain);
 
       notify(entry);
@@ -936,11 +824,8 @@ function doFetch(
 // ── Resync handler ──────────────────────────────────────────────────────────
 
 /**
- * Called by ParcaeProvider after the transport's hello handshake
- * lands on a (re)connection. Fires a batched `resync` RPC for every
- * cache entry that has a live subscription, restoring server-side
- * subscription state in one round trip. Entries with no `queryHash`
- * (never fetched) are handled by the `[key]` mount effect instead.
+ * The connection is new, so the server knows none of its live queries. One request restores those
+ * that somebody reads; the others are read again when they are next shown.
  */
 export function _onResyncRequired(client: ParcaeClient): void {
   const cache = caches.get(client);
@@ -951,16 +836,20 @@ export function _onResyncRequired(client: ParcaeClient): void {
     generation: number;
     modelType: string;
     steps: unknown[];
-    queryHash: string | null;
     subscribe: boolean;
     have: Record<string, string> | null;
   }[] = [];
 
   for (const [cacheKey, entry] of cache) {
-    if (entry.refs <= 0) continue;
-    if (!entry.chain) continue;
-    const modelType = entry.chain.__modelType;
-    if (!modelType) continue;
+    if (entry.refs <= 0) {
+      stop(entry);
+      // As if never read, though its rows stay: the next mount reads it and shows them until then.
+      entry.chain = null;
+      collectLater(entry);
+      continue;
+    }
+    const modelType = entry.chain?.__modelType;
+    if (!entry.chain || !modelType) continue;
     entry.fetchPromise = null;
     entry.resyncPending = true;
     entries.push({
@@ -969,7 +858,6 @@ export function _onResyncRequired(client: ParcaeClient): void {
       generation: ++entry.generation,
       modelType,
       steps: entry.chain.__steps ?? [],
-      queryHash: entry.queryHash,
       subscribe: entry.subscribe,
       have: entry.loaded ? holdings(entry.items, entry.chain.__steps) : null,
     });
@@ -984,11 +872,7 @@ export function _onResyncRequired(client: ParcaeClient): void {
           key: e.cacheKey,
           modelType: e.modelType,
           steps: e.steps,
-          queryHash: e.queryHash,
-          // Omit `subscribe` when default `true` so older backends that
-          // don't know the field continue to work — they treat absence
-          // as subscribed, which is the existing behaviour.
-          ...(e.subscribe === false ? { subscribe: false } : {}),
+          ...(e.subscribe ? {} : { subscribe: false }),
           ...(e.have ? { have: e.have } : {}),
         })),
       );
@@ -997,36 +881,24 @@ export function _onResyncRequired(client: ParcaeClient): void {
         const result = byKey.get(e.cacheKey);
         const entry = e.entry;
         if (!isLive(entry) || entry.generation !== e.generation) continue;
-        if (
-          !result ||
-          !Array.isArray(result.items) ||
-          typeof result.totalCount !== "number" ||
-          (result.hash !== null && typeof result.hash !== "string")
-        ) {
-          recoverResyncEntry(
-            e.cacheKey,
-            entry,
-            new Error("Incomplete query resync response"),
-          );
+        if (result?.error) {
+          recoverResyncEntry(e.cacheKey, entry, new Error(result.error), true);
+          continue;
+        }
+        if (!result) {
+          recoverResyncEntry(e.cacheKey, entry, new Error("Incomplete query resync response"));
           continue;
         }
 
-        const items = result.items as any[];
         const adapter = entry.client.adapter;
         const ModelClass = entry.chain?.__modelClass;
         const hydrated = ModelClass
-          ? items.map((row) => ModelClass.hydrate(adapter, row))
-          : items;
+          ? result.items.map((row) => ModelClass.hydrate(adapter, row))
+          : result.items;
         // An answer to what this entry holds resends only the rows that moved.
-        const next = Array.isArray(result.ids)
-          ? heldInOrder(entry.items, hydrated, result.ids)
-          : hydrated;
+        const next = result.ids ? heldInOrder(entry.items, hydrated, result.ids) : hydrated;
         if (!next) {
-          recoverResyncEntry(
-            e.cacheKey,
-            entry,
-            new Error("Incomplete query resync response"),
-          );
+          recoverResyncEntry(e.cacheKey, entry, new Error("Incomplete query resync response"));
           continue;
         }
 
@@ -1042,13 +914,6 @@ export function _onResyncRequired(client: ParcaeClient): void {
         entry.error = null;
         entry.retryCount = 0;
 
-        // The server may have rebuilt a fresh subscription on the new
-        // socket — wire it up if the hash changed. The old listener
-        // is disposed by the swap. Static entries (`subscribe:
-        // false`) get `hash: null` back from the resync handler, so
-        // this block naturally skips; the explicit `subscribe !==
-        // false` guard is defensive in case a misbehaving backend
-        // hands one out.
         if (result.hash && entry.chain) {
           attachSubscription(entry, result.hash, entry.chain);
         } else {
@@ -1066,14 +931,8 @@ export function _onResyncRequired(client: ParcaeClient): void {
         recoverResyncEntry(e.cacheKey, e.entry, error);
       }
     } finally {
-      // Release every entry this batch claimed, including the ones both
-      // handlers skipped on a generation mismatch — a flag left set
-      // there would block the mount effect from ever restarting them.
-      // A newer batch that already re-claimed an entry owns its flag,
-      // which the generation check is what distinguishes.
-      for (const e of entries) {
-        if (e.entry.generation !== e.generation) continue;
-        e.entry.resyncPending = false;
+      for (const { entry, generation } of entries) {
+        if (entry.generation === generation) entry.resyncPending = false;
       }
     }
   });
@@ -1081,17 +940,8 @@ export function _onResyncRequired(client: ParcaeClient): void {
 
 // ── useQuery ───────────────────────────────────────────────────────────────
 
+/** Two different `where` callbacks must give two keys, so they go in as the steps they record. */
 function serializeStepsForKey(steps: any[] | undefined): string {
-  // Runs on every render of every `useQuery` consumer. The
-  // `serializeLazyQueryArgs` pass is SHALLOW — it only transforms
-  // function args (where-callbacks) into their recorded `__nested`
-  // step lists and returns everything else by reference — so its
-  // per-render cost is one map per step. It must stay: chain
-  // factories pre-serialize their `__steps`, but raw steps handed to
-  // `buildKey` directly (tests, custom factories) carry live
-  // callbacks, and two different predicates must not collapse into
-  // one cache key. The real per-render cost here is the
-  // `JSON.stringify`, which is the key itself.
   return JSON.stringify(
     (steps ?? []).map((s) => ({
       method: s?.method,
@@ -1100,14 +950,7 @@ function serializeStepsForKey(steps: any[] | undefined): string {
   );
 }
 
-/**
- * Build the cache key from a chain + session. Identity-stable across
- * disconnects because session.userId doesn't change on disconnect.
- * `subscribe: false` mounts get a distinct `:nosub` suffix so a
- * static and a dynamic consumer of the same chain don't share the
- * same cache entry (they would otherwise conflict on `queryHash` and
- * the wire shape of the find request).
- */
+/** A read with live updates and one without are two entries: their requests differ. */
 function buildKey(
   modelType: string | undefined,
   userId: string | null,
@@ -1185,10 +1028,7 @@ function liveOf(entry: CacheEntry): Live<any> {
     refetch: () => {
       if (!entry.chain || !isLive(entry)) return;
       entry.retryCount = 0;
-      if (entry.retryTimer) {
-        clearTimeout(entry.retryTimer);
-        entry.retryTimer = null;
-      }
+      clearRetry(entry);
       void doFetch(entry.key, entry, entry.chain, entry.client);
     },
     addOptimistic: (item) => {
@@ -1252,23 +1092,9 @@ function begin(
   client: ParcaeClient,
 ): void {
   entry.retryCount = 0;
-  if (entry.retryTimer) {
-    clearTimeout(entry.retryTimer);
-    entry.retryTimer = null;
-  }
-
-  // Refetch an empty entry unless something is already working on it.
-  // Keying off `loading`/`error` instead stranded the entry: a resync
-  // that superseded an in-flight fetch leaves `loading` true with
-  // nothing scheduled, and a mount that trusts that flag issues no
-  // request, so the screen pulses a skeleton for the life of the
-  // process. Ownership is what the guard has to test, not appearance.
-  const idle = !entry.fetchPromise && !entry.retryTimer && !entry.resyncPending;
-  if (!entry.chain) {
-    void doFetch(key, entry, chain, client);
-  } else if (!entry.loaded && idle) {
-    void doFetch(key, entry, chain, client);
-  }
+  clearRetry(entry);
+  const isIdle = !entry.fetchPromise && !entry.resyncPending;
+  if (!entry.chain || (!entry.loaded && isIdle)) void doFetch(key, entry, chain, client);
 }
 
 /**
@@ -1285,11 +1111,7 @@ export function useLive<T>(
 
   const subscribe = options.subscribe !== false;
 
-  // Hold off building a key until the session has resolved. Identity
-  // is required for both correctness (queries scope by user) and key
-  // stability (we can't change keys mid-flight just because the
-  // session is still pending). Once the session resolves (anonymous
-  // or authenticated), the key is final until userId changes.
+  // Rows and keys belong to a user, so nothing is read before the session says who that is.
   const sessionReady = sessionStatus !== "pending";
   const canQuery =
     sessionStatus === "anonymous" || sessionStatus === "authenticated";
@@ -1321,33 +1143,24 @@ export function useLive<T>(
   if (entry) collectLater(entry);
   const live: Live<T> = entry ? liveOf(entry) : sessionReady ? IDLE : PENDING;
 
-  // ── Stuck-loading diagnostic ───────────────────────────────────
-  // A query loading this long is stuck: the session never resolved
-  // (no key can be built) or the fetch/subscribe hung. Emit once per
-  // mount through the client; the app decides how to report.
+  // A query that loads this long is stuck. The client says so once a mount, and the app decides what to report.
   useEffect(
     () =>
       effect(() => {
         if (!live.loading.value) return;
         const startedAt = Date.now();
         const timer = setTimeout(() => {
-          const currentClient: any = client;
-          try {
-            currentClient?._emitDiagnostic?.("query-stuck", {
-              modelType: chainRef.current?.__modelType ?? "unknown",
-              elapsedMs: Date.now() - startedAt,
-              sessionStatus: currentClient?.session?.state?.status ?? "unknown",
-            });
-          } catch {
-            log.warn("useQuery: stuck diagnostic emit failed");
-          }
+          client._emitDiagnostic?.("query-stuck", {
+            modelType: chainRef.current?.__modelType ?? "unknown",
+            elapsedMs: Date.now() - startedAt,
+            sessionStatus: client.session.state.status,
+          });
         }, QUERY_STUCK_MS);
         return () => clearTimeout(timer);
       }),
     [client, live],
   );
 
-  // ── Drift poll ─────────────────────────────────────────────────
   const pollMs = options.poll ?? 0;
   useEffect(() => {
     if (!key) return;
@@ -1494,16 +1307,7 @@ export function useRows(
 export interface PrefetchOptions {
   /** Wait for the session to resolve before building the cache key. Default `true`. */
   waitForSession?: boolean;
-  /**
-   * When `false`, the prefetch is treated as static — same semantics
-   * as `useQuery({ subscribe: false })`. The wire request carries
-   * `__subscribe: false`, the backend skips `QuerySubscriptionManager
-   * .subscribe`, and the resulting cache entry never has a
-   * `queryHash`. Use this when prefetching for SSR / warm-cache of a
-   * chain whose matching `useQuery` will also be `{ subscribe: false }`
-   * — otherwise the two will produce separate cache entries because
-   * `subscribe` is part of the cache key. Default `true`.
-   */
+  /** As in `useQuery`, and it must match it: the two are different entries. */
   subscribe?: boolean;
 }
 
@@ -1552,8 +1356,6 @@ export async function prefetch<T>(
       settle(entry.error);
       return;
     }
-    // A completed list response is usable even when an older backend
-    // does not return a subscription hash.
     if (!entry.loading && entry.chain !== null) {
       settle(entry.items as T[]);
       return;
@@ -1571,15 +1373,6 @@ export async function prefetch<T>(
       void doFetch(key, entry, chain as any, client);
     }
   });
-}
-
-/** @internal — exposed so the Provider can drive evictions. */
-export function _purgeCacheForUser(
-  client: ParcaeClient,
-  prevUserId: string | null,
-  nextUserId?: string | null,
-): void {
-  purgeCacheForUser(client, prevUserId, nextUserId);
 }
 
 /** @internal */
@@ -1606,7 +1399,7 @@ export const __test = {
     key: string,
     chain: QueryChain<any>,
     client: ParcaeClient,
-    subscribe?: boolean,
+    subscribe = !key.endsWith(":nosub"),
   ): CacheEntry {
     const entry = getOrCreate(client, key, subscribe);
     void doFetch(key, entry, chain, client);
@@ -1616,7 +1409,7 @@ export const __test = {
     client: ParcaeClient,
     key: string,
     onChange: () => void,
-    subscribe?: boolean,
+    subscribe = !key.endsWith(":nosub"),
   ): () => void {
     const entry = getOrCreate(client, key, subscribe);
     entry.refs++;
@@ -1631,10 +1424,6 @@ export const __test = {
       entry.refs--;
     };
   },
-  getMergedItems(entry: CacheEntry): any[] {
-    return getMergedItems(entry);
-  },
-  onResyncRequired(client: ParcaeClient): void {
-    _onResyncRequired(client);
-  },
+  getMergedItems,
+  onResyncRequired: _onResyncRequired,
 };

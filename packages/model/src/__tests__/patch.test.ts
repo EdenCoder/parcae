@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { dedupOps, ops } from "../patch";
+import { ops, patched } from "../patch";
 import { orderEmissionDisabled, type PatchOp } from "../adapters/types";
 
 describe("ops (unscoped builders)", () => {
@@ -81,83 +81,14 @@ describe("ops.scope", () => {
   });
 });
 
-describe("dedupOps", () => {
-  it("drops sub-field removes under a parent remove", () => {
-    const input: PatchOp[] = [
-      { op: "remove", path: "/blocks/X/shots/Y/render" },
-      { op: "remove", path: "/blocks/X/shots/Y/render/url" },
-      { op: "remove", path: "/blocks/X/shots/Y/render/duration" },
-    ];
-    const out = dedupOps(input);
-    expect(out).toEqual([
-      { op: "remove", path: "/blocks/X/shots/Y/render" },
-    ]);
-  });
-
-  it("preserves siblings under the same parent", () => {
-    const input: PatchOp[] = [
-      { op: "remove", path: "/blocks/X/shots/Y/render" },
-      { op: "remove", path: "/blocks/X/shots/Y/sketch" },
-      { op: "remove", path: "/blocks/X/shots/Y/panel" },
-    ];
-    const out = dedupOps(input);
-    expect(out).toHaveLength(3);
-    expect(out.map((o) => o.path)).toEqual([
-      "/blocks/X/shots/Y/render",
-      "/blocks/X/shots/Y/sketch",
-      "/blocks/X/shots/Y/panel",
-    ]);
-  });
-
-  it("keeps ordered guards while dropping mutations under a parent-remove", () => {
-    // The whole point: fast-json-patch throws when an op targets a
-    // path whose parent was just removed in the same batch. Dedup
-    // collapses these so callers can freely compose helpers without
-    // having to know the cleanup order.
-    const input: PatchOp[] = [
-      { op: "test", path: "/blocks/X/image/url", value: "old" },
-      { op: "remove", path: "/blocks/X/image" },
-      { op: "replace", path: "/blocks/X/image/url", value: "foo" },
-      { op: "add", path: "/blocks/X/image/hash", value: "deadbeef" },
-    ];
-    const out = dedupOps(input);
-    expect(out).toEqual([
-      { op: "test", path: "/blocks/X/image/url", value: "old" },
-      { op: "remove", path: "/blocks/X/image" },
-    ]);
-  });
-
-  it("collapses duplicate identical removes to one", () => {
-    const input: PatchOp[] = [
-      { op: "remove", path: "/a" },
-      { op: "remove", path: "/a" },
-      { op: "remove", path: "/a" },
-    ];
-    const out = dedupOps(input);
-    expect(out).toEqual([{ op: "remove", path: "/a" }]);
-  });
-
-  it("preserves non-overlapping ops in order", () => {
-    const input: PatchOp[] = [
-      { op: "replace", path: "/a", value: 1 },
-      { op: "remove", path: "/b/x" },
-      { op: "add", path: "/c", value: 2 },
-    ];
-    const out = dedupOps(input);
-    expect(out).toEqual(input);
-  });
-
-  it("returns empty for empty input", () => {
-    expect(dedupOps([])).toEqual([]);
-  });
-
-  it("is a no-op when no removes are present", () => {
-    const input: PatchOp[] = [
-      { op: "replace", path: "/a", value: 1 },
-      { op: "add", path: "/b", value: 2 },
-    ];
-    const out = dedupOps(input);
-    expect(out).toEqual(input);
+describe("patched", () => {
+  it.each<[string, object, PatchOp[], object]>([
+    ["writes under a path it removed", { a: { b: 1 } }, [ops.remove("/a"), ops.add("/a/c", 2)], { a: { c: 2 } }],
+    ["replaces a path it removed", { a: 1 }, [ops.remove("/a"), ops.add("/a", 2)], { a: 2 }],
+    ["removes two elements at one index", { l: [1, 2, 3] }, [ops.remove("/l/0"), ops.remove("/l/0")], { l: [3] }],
+    ["ignores a second remove", { a: { b: 1 }, c: 1 }, [ops.remove("/a"), ops.remove("/a"), ops.remove("/a/b")], { c: 1 }],
+  ])("%s", (_name, before, batch, after) => {
+    expect(patched(before, batch)).toEqual(after);
   });
 });
 

@@ -50,7 +50,7 @@ const app = createApp({
   root: process.cwd(), // project root (default: cwd)
 });
 
-await app.start({ port: 3000, dev: true });
+await app.start({ port: 3000 });
 ```
 
 Controllers, hooks, and jobs self-register on import — just put files in the directory and they're auto-loaded (like Next.js pages).

@@ -898,7 +898,7 @@ describe("Model", () => {
       expect(post.__patchingPaths.size).toBe(0);
     });
 
-    it("emits normalized cloned local ops with the current revision", () => {
+    it("emits cloned local ops with the current revision", () => {
       const post = Post.hydrate(adapter, {
         id: "p1",
         meta: { nested: true },
@@ -909,12 +909,14 @@ describe("Model", () => {
       post.stage([
         { op: "remove", path: "/meta" },
         { op: "remove", path: "/meta/nested" },
-        { op: "remove", path: "/meta" },
       ]);
 
       expect(events).toEqual([
         {
-          ops: [{ op: "remove", path: "/meta" }],
+          ops: [
+            { op: "remove", path: "/meta" },
+            { op: "remove", path: "/meta/nested" },
+          ],
           source: "local",
           revision: 1,
         },

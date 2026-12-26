@@ -22,7 +22,7 @@ import { EventEmitter } from "eventemitter3";
 
 // eslint-disable-next-line import/first
 import {
-  _purgeCacheForUser,
+  purgeCacheForUser,
   __test as useQueryTest,
 } from "../react/useQuery";
 
@@ -468,6 +468,27 @@ describe("useQuery — cache lifecycle across disconnect/reconnect", () => {
     release();
   });
 
+  it("drops the rows of an entry the server refuses, and says why", async () => {
+    const client = new FakeClient();
+    const chain = makeChain({ results: [{ id: "p1", title: "one" }], queryHash: "h" });
+    const key = useQueryTest.buildKey("post", "u1", chain.__steps);
+    const release = useQueryTest.retain(client as any, key, () => {});
+    useQueryTest.fetch(key, chain, client as any);
+    await new Promise((resolve) => setImmediate(resolve));
+    const entry = useQueryTest.getEntry(client as any, key)!;
+    expect(entry.items).toHaveLength(1);
+
+    client.resync.mockResolvedValueOnce([
+      { key, hash: null, items: [], totalCount: 0, error: "Forbidden" },
+    ]);
+    useQueryTest.onResyncRequired(client as any);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(entry.items).toEqual([]);
+    expect(entry.error?.message).toBe("Forbidden");
+    expect(client.countSubs("query:h")).toBe(0);
+    release();
+  });
+
   it("does not let a pre-resync fetch overwrite the resync result", async () => {
     const client = new FakeClient();
     const staleFetch = deferred<any[]>();
@@ -557,7 +578,7 @@ describe("useQuery — cache lifecycle across disconnect/reconnect", () => {
     release();
   });
 
-  it("keeps stale items and retries an incomplete resync entry", async () => {
+  it("keeps the rows of an entry a resync leaves out, and retries it", async () => {
     vi.useFakeTimers();
     const client = new FakeClient();
     const chain = makeChain({
@@ -568,7 +589,7 @@ describe("useQuery — cache lifecycle across disconnect/reconnect", () => {
     const release = useQueryTest.retain(client as any, key, () => {});
     useQueryTest.fetch(key, chain, client as any);
     await vi.advanceTimersByTimeAsync(0);
-    client.resync.mockResolvedValueOnce([{ key, items: [] }]);
+    client.resync.mockResolvedValueOnce([]);
 
     useQueryTest.onResyncRequired(client as any);
     await vi.advanceTimersByTimeAsync(0);
@@ -578,30 +599,6 @@ describe("useQuery — cache lifecycle across disconnect/reconnect", () => {
     expect(entry.loading).toBe(false);
     expect(entry.retryTimer).not.toBeNull();
     expect(client.countSubs("query:incomplete-hash")).toBe(0);
-    release();
-  });
-
-  it("removes stale subscriptions for an explicit empty denied result", async () => {
-    const client = new FakeClient();
-    const chain = makeChain({
-      results: [{ id: "stale" }],
-      queryHash: "denied-hash",
-    });
-    const key = useQueryTest.buildKey("post", "u1", chain.__steps);
-    const release = useQueryTest.retain(client as any, key, () => {});
-    useQueryTest.fetch(key, chain, client as any);
-    await new Promise((resolve) => setImmediate(resolve));
-    client.resync.mockResolvedValueOnce([
-      { key, hash: null, items: [], totalCount: 0 },
-    ]);
-
-    useQueryTest.onResyncRequired(client as any);
-    await new Promise((resolve) => setImmediate(resolve));
-
-    const entry = useQueryTest.getEntry(client as any, key)!;
-    expect(entry.items).toEqual([]);
-    expect(entry.queryHash).toBeNull();
-    expect(client.countSubs("query:denied-hash")).toBe(0);
     release();
   });
 
@@ -720,7 +717,7 @@ describe("useQuery — cache lifecycle across disconnect/reconnect", () => {
     useQueryTest.fetch(secondKey, second, client as any);
     await new Promise((resolve) => setImmediate(resolve));
 
-    _purgeCacheForUser(client as any, "u1");
+    purgeCacheForUser(client as any, "u1");
 
     expect(client.countSubs("query:hash-a")).toBe(0);
     expect(client.countSubs("query:hash-b")).toBe(0);

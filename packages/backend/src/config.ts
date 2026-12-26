@@ -7,38 +7,18 @@
 import { z } from "zod";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseEnv } from "node:util";
 
-/**
- * Load .env file into process.env if it exists.
- * Supports basic KEY=VALUE format with # comments.
- */
+/** Adds what `.env` in `dir` sets to `process.env`. A variable that is already set keeps its value. */
 function loadEnvFile(dir: string = process.cwd()): void {
-  const envPath = resolve(dir, ".env");
-  if (!existsSync(envPath)) return;
-
-  const content = readFileSync(envPath, "utf-8");
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    const value = trimmed.slice(eqIdx + 1).trim();
-    // Don't override existing env vars
-    if (process.env[key] === undefined) {
-      process.env[key] = value;
-    }
+  const file = resolve(dir, ".env");
+  if (!existsSync(file)) return;
+  for (const [name, value] of Object.entries(parseEnv(readFileSync(file, "utf-8")))) {
+    process.env[name] ??= value;
   }
 }
 
-/**
- * Parse a boolean-like env string. Returns `true`, `false`, or `null` for
- * unrecognised values (which Zod converts to a validation error).
- *
- * Accepts: true/false, 1/0, yes/no, on/off, empty string → false.
- * Used by both `envBoolean` and `parseNameList` so the accepted set
- * is consistent.
- */
+/** `null` when `v` is not one of the words for true or false. The empty string is false. */
 function parseBoolString(v: string): boolean | null {
   switch (v.trim().toLowerCase()) {
     case "true":
@@ -57,13 +37,7 @@ function parseBoolString(v: string): boolean | null {
   }
 }
 
-/**
- * Strict boolean coercion for env vars.
- *
- * `z.coerce.boolean()` is a footgun — it delegates to JS `Boolean(x)` which
- * returns `true` for any non-empty string, so `"false"` becomes `true`.
- * Instead: accept the strings we mean to accept, and reject the rest.
- */
+/** `z.coerce.boolean()` reads `"false"` as true. */
 const envBoolean = z
   .union([z.boolean(), z.string()])
   .optional()
@@ -80,6 +54,8 @@ const envBoolean = z
     }
     return result;
   });
+
+const positiveInteger = z.coerce.number().int().positive();
 
 export const configSchema = z.object({
   /**
@@ -187,6 +163,21 @@ export const configSchema = z.object({
 
   /** job queue name. Default: "parcae" */
   JOB_QUEUE_NAME: z.string().optional().default("parcae"),
+
+  /** The most connections each Postgres pool opens. */
+  DB_POOL_MAX: positiveInteger.min(2).default(25),
+
+  /** How many live-query refreshes read the database at once. Default 8. */
+  PARCAE_REEVAL_CONCURRENCY: positiveInteger.optional(),
+
+  /** How many live queries one socket may hold. Default 500. */
+  PARCAE_MAX_SUBSCRIPTIONS_PER_SOCKET: positiveInteger.optional(),
+
+  /** How many queries one reconnect may ask for. Default 100. */
+  PARCAE_MAX_RESYNC_QUERIES: positiveInteger.optional(),
+
+  /** How many of those run at once. Default 8. */
+  PARCAE_RESYNC_CONCURRENCY: positiveInteger.optional(),
 });
 
 export type Config = z.infer<typeof configSchema>;

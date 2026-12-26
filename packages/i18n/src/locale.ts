@@ -132,7 +132,6 @@ export function resolveLocale<TLocale extends string>(
   requested: string | readonly (string | null | undefined)[] | null | undefined,
   config: ParcaeI18nConfig<TLocale>,
 ): LocaleResolution<TLocale> {
-  assertI18nConfig(config);
   const candidates = toLocaleCandidates(requested);
 
   for (const candidate of candidates) {
@@ -155,8 +154,6 @@ export function detectLocale<TLocale extends string>(
   config: ParcaeI18nConfig<TLocale>,
   options: LocaleDetectionOptions = {},
 ): LocaleResolution<TLocale> {
-  assertI18nConfig(config);
-
   const opts = { ...DEFAULT_DETECTION, ...options };
   const checks: Array<{ source: LocaleSource; candidates: string[] }> = [
     {
@@ -309,7 +306,13 @@ function readCookieBag(
     for (const part of cookies.split(";")) {
       const [rawKey, ...rawValue] = part.trim().split("=");
       if (rawKey !== name) continue;
-      return decodeURIComponent(rawValue.join("="));
+      const value = rawValue.join("=");
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        // boundary: the browser sends any cookie it has; one that is not encoded is read as it is.
+        return value;
+      }
     }
     return null;
   }

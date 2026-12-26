@@ -50,20 +50,13 @@ import type { enqueue, lock } from "../services/context";
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export type HookTiming = "lock" | "before" | "after";
-export type HookAction = "save" | "patch" | "remove" | "create" | "update";
+export type HookAction = "save" | "patch" | "remove" | "create";
 
-export type HookHandler<M = any> = (ctx: HookContext<M>) => Promise<void> | void;
+export type HookHandler<M extends Model = any> = (ctx: HookContext<M>) => Promise<void> | void;
 
-export interface HookContext<M = any> {
-  /**
-   * The model instance being acted upon. When `M` is a concrete `Model`
-   * subclass, this resolves to `WithRefs<M>` so the `$ref` string accessors
-   * the adapter installs at runtime are typed without a cast — callers write
-   * `HookContext<Plan>` and read `model.$patient` directly. The `= any`
-   * default keeps a bare `HookContext` permissive for the rare handler that
-   * intentionally works untyped.
-   */
-  model: M extends Model ? WithRefs<M> : M;
+export interface HookContext<M extends Model = any> {
+  /** The row, with its `$ref` accessors. */
+  model: WithRefs<M>;
   /** The action being performed. */
   action: HookAction;
   /** Mutation inputs; after save/patch, `result` is the persisted acknowledgement. */
@@ -84,10 +77,8 @@ export interface HookContext<M = any> {
    * run fire-and-forget, outside the caller's error path. A warning is
    * logged in that case.
    *
-   * Note: this primitive does NOT provide DB atomicity. The adapter's own
-   * INSERT/UPDATE/DELETE is not wrapped in a transaction, so DB writes
-   * from hooks are not rolled back. Use `onError` specifically for
-   * compensating external (non-DB) side effects.
+   * Database writes need no compensation: a write and its hooks that are not
+   * async share one transaction. Use `onError` for external side effects only.
    */
   onError: (fn: () => Promise<void> | void) => void;
 }
@@ -146,38 +137,17 @@ export function clearHooks(): void {
   registeredHooks.length = 0;
 }
 
-// ─── Registration helpers ────────────────────────────────────────────────────
-
-/**
- * Parse flexible args: (handler) or (handler, options)
- */
-function parseArgs(args: any[]): {
-  handler: HookHandler;
-  options: HookOptions;
-} {
-  if (args.length === 1) return { handler: args[0], options: {} };
-
-  const last = args[args.length - 1];
-  if (typeof last === "object" && typeof last !== "function") {
-    return { handler: args[0], options: last };
-  }
-  return { handler: args[0], options: {} };
-}
+// ─── Registration ────────────────────────────────────────────────────────────
 
 function register(
   modelClass: ModelConstructor,
   timing: HookTiming,
   action: HookAction,
-  ...args: any[]
+  handler: HookHandler,
+  options: HookOptions = {},
 ): HookEntry {
-  const { handler, options } = parseArgs(args);
-
-  // "First save IS a create." The adapter dispatches action "create"
-  // for new rows and "save" for full re-saves — but a hook registered
-  // for 'save' almost always means "whenever this row is written".
-  // Alias 'create' onto 'save' registrations so create-only flows
-  // (toggle rows, one-shot inserts) don't silently bypass save hooks.
-  // Register 'create' explicitly for creation-only behavior.
+  // The adapter dispatches "create" for a new row and "save" for a re-save. A "save" hook means
+  // "whenever this row is written", so it runs on both.
   const actions: HookAction[] = action === "save" ? ["save", "create"] : [action];
 
   const entry: HookEntry = {
@@ -197,92 +167,27 @@ function register(
 
 // ─── Hook API ────────────────────────────────────────────────────────────────
 
-/**
- * Model lifecycle hooks — mirrors the route API pattern.
- *
- * ```typescript
- * hook.after(Post, "save", async ({ model }) => { ... });
- * hook.before(Post, "remove", async ({ model }) => { ... });
- * hook.after(Post, "patch", handler, { async: true, priority: 200 });
- * ```
- */
-/**
- * The hook registration API. Each method has a typed overload that
- * threads the model class's instance type into the handler (so
- * `ctx.model` is `WithRefs<Instance>` with no cast) plus a loose
- * fallback overload that preserves the original flexible call shape.
- */
+type Register = <M extends Model>(
+  modelClass: ModelConstructor<M>,
+  action: HookAction,
+  handler: HookHandler<M>,
+  options?: HookOptions,
+) => HookEntry;
+
 export interface HookApi {
   /** Acquire aggregate locks before the mutation locks its own row. */
-  lock<M extends Model>(
-    modelClass: ModelConstructor<M>,
-    action: HookAction,
-    handler: HookHandler<M>,
-    options?: HookOptions,
-  ): HookEntry;
-  lock(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry;
-  /**
-   * Register an "after" hook — runs after the action completes.
-   *
-   * The model class threads its instance type into the handler, so
-   * `ctx.model` is typed `WithRefs<Instance>` (carrying the `$ref`
-   * accessors the adapter installs at runtime) with no cast needed.
-   */
-  after<M extends Model>(
-    modelClass: ModelConstructor<M>,
-    action: HookAction,
-    handler: HookHandler<M>,
-    options?: HookOptions,
-  ): HookEntry;
-  after(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry;
-
-  /**
-   * Register a "before" hook — runs before the action.
-   *
-   * Same typing contract as `after`: `ctx.model` is `WithRefs<Instance>`.
-   */
-  before<M extends Model>(
-    modelClass: ModelConstructor<M>,
-    action: HookAction,
-    handler: HookHandler<M>,
-    options?: HookOptions,
-  ): HookEntry;
-  before(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry;
+  lock: Register;
+  /** Runs before the write. */
+  before: Register;
+  /** Runs after the write. */
+  after: Register;
 }
 
 export const hook: HookApi = {
-  lock(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry {
-    return register(modelClass, "lock", action, ...args);
-  },
-  after(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry {
-    return register(modelClass, "after", action, ...args);
-  },
-
-  before(
-    modelClass: ModelConstructor,
-    action: HookAction,
-    ...args: any[]
-  ): HookEntry {
-    return register(modelClass, "before", action, ...args);
-  },
+  lock: (modelClass, action, handler, options) =>
+    register(modelClass, "lock", action, handler, options),
+  before: (modelClass, action, handler, options) =>
+    register(modelClass, "before", action, handler, options),
+  after: (modelClass, action, handler, options) =>
+    register(modelClass, "after", action, handler, options),
 };

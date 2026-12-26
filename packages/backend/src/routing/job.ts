@@ -90,13 +90,8 @@ export function clearJobs(): void {
 /**
  * Register a background job processor.
  *
- * Registration is idempotent on `name`: if the same name is registered
- * more than once (which happens in real codebases when a `jobs/foo.ts`
- * file is imported as a side effect by something in `hooks/` or
- * `controllers/` _and then_ discovered directly by the auto-discovery
- * scan), the latest registration wins. Without this guard you'd end up
- * with N BullMQ Worker instances per job after the per-queue routing
- * change, each duplicating the Redis traffic.
+ * The latest registration of a `name` wins: discovery may import a file that another file has
+ * already imported.
  *
  * ```typescript
  * job("post:index", async ({ data }) => {

@@ -87,11 +87,11 @@ metric.event(Nudge, {
   org: (m) => m.org,
   subject: (m) => m.$patient,
   when: (m, ctx) => isDispatched(m),                   // predicate gates emission; may be async
-  on: ["create", "update"],                            // lifecycle actions; default ["create"]
+  on: ["create", "patch"],                             // lifecycle actions; default ["create"]
 });
 ```
 
-`EventCaptureSpec` fields: `key` (required), `org` (required `(m) => string`), `subject?`, `occurredAt?` (defaults to `model.createdAt` then `now`), `source?` (`EventSource` or `(m) => EventSource`, default `"system"`), `dimensions?`, `when?` (`(m, ctx) => boolean | Promise<boolean>`, return `false` to drop), `on?` (default `["create"]`, also accepts `"save" | "update" | "patch"`).
+`EventCaptureSpec` fields: `key` (required), `org` (required `(m) => string`), `subject?`, `occurredAt?` (defaults to `model.createdAt` then `now`), `source?` (`EventSource` or `(m) => EventSource`, default `"system"`), `dimensions?`, `when?` (`(m, ctx) => boolean | Promise<boolean>`, return `false` to drop), `on?` (default `["create"]`, also accepts `"save" | "patch"`).
 
 - **`org` is mandatory.** It is called at emit time as `spec.org(model)`; if you omit it the handler throws. `analytics_event` is org-scoped.
 - **`subject` defaults** to the model's `$patient` / `patient` id, then `$user` / `user` id; if neither resolves and you didn't supply `subject`, emit throws.

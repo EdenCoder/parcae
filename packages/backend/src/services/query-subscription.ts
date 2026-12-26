@@ -4,9 +4,10 @@
  * execute the prepared query and its count directly.
  */
 
-import type { ModelConstructor, QueryChain, ScopeContext } from "@parcae/model";
+import type { ModelConstructor, QueryChain, QueryStep, ScopeContext } from "@parcae/model";
 import { extractExpandFields, stripExpandSteps } from "@parcae/model";
 import type { BackendAdapter } from "../adapters/model";
+import { ClientError } from "../helpers";
 import { RefLoader } from "./ref-loader";
 import { deniedFields } from "./field-policy";
 import { pickSelection, type Selection } from "./derived-fields";
@@ -18,8 +19,6 @@ import {
   type ResolvedExpand,
 } from "./hydrate-expansions";
 
-// ─── prepareClientQuery ──────────────────────────────────────────────────────
-
 export interface PrepareClientQueryOptions {
   /** Model whose `scope.read` already gated the caller. */
   ModelClass: ModelConstructor;
@@ -27,27 +26,19 @@ export interface PrepareClientQueryOptions {
   scopeResult: Record<string, any>;
   /** Raw `__query` payload from the client — array or JSON string. */
   rawSteps: unknown;
-  /**
-   * Type → constructor index built once per route registration / app
-   * boot. `validateExpandSpecs` needs it to resolve a ref target
-   * without coupling to BackendAdapter internals.
-   */
-  modelByType: Map<string, ModelConstructor>;
   adapter: BackendAdapter;
   /** Forwarded to `queryFromClient` for the `scope.fields` policy. */
   ctx?: ScopeContext;
 }
 
 export interface PreparedClientQuery {
-  /** SQL-replayable chain — expand steps stripped. */
   query: QueryChain<any>;
-  /** Resolved expand projections, frozen by `validateExpandSpecs`. */
-  expandResolved: readonly ResolvedExpand[];
+  /** The refs to embed in each row, which SQL does not read. */
+  expand: readonly ResolvedExpand[];
   /** What the read's `select` sends, kept on each row after `sanitize()`. */
   selection: Selection;
-  /** Normalised, expand-stripped step array — exposed for callers
-   *  that want to introspect the SQL-side step list. */
-  steps: any[];
+  /** The steps `query` replays. */
+  steps: QueryStep[];
   /**
    * Columns `scope.fields` withholds from this caller. The step replay
    * already enforces it; exposed so aggregate routes (`__sum`), which
@@ -57,19 +48,18 @@ export interface PreparedClientQuery {
   denied: ReadonlySet<string>;
 }
 
-/**
- * Normalise the wire shape. `__query` arrives either as an Array (the
- * socket-RPC path) or as a JSON-encoded string (HTTP query string).
- */
-function normaliseSteps(rawSteps: unknown): any[] {
-  if (Array.isArray(rawSteps)) return rawSteps;
-  if (typeof rawSteps !== "string") return [];
+/** `__query` arrives as an array over a socket and as JSON in an HTTP query string. */
+function parseSteps(rawSteps: unknown): QueryStep[] {
+  let steps = rawSteps;
   try {
-    const parsed = JSON.parse(rawSteps);
-    return Array.isArray(parsed) ? parsed : [];
+    if (typeof steps === "string") steps = JSON.parse(steps);
   } catch {
-    return [];
+    throw new ClientError("Invalid __query");
   }
+  const isStep = (step: any): step is QueryStep =>
+    typeof step?.method === "string" && Array.isArray(step.args);
+  if (!Array.isArray(steps) || !steps.every(isStep)) throw new ClientError("Invalid __query");
+  return steps;
 }
 
 /**
@@ -80,137 +70,49 @@ function normaliseSteps(rawSteps: unknown): any[] {
  * the DB never stored. The ordered columns come too, though never on the
  * wire: the subscription manager tells by them that a row has moved.
  */
-function ensureKeysSelected(steps: any[]): any[] {
+function ensureKeysSelected(steps: readonly QueryStep[]): QueryStep[] {
   const ordered = steps
-    .filter((s) => s?.method === "orderBy")
-    .map((s) => s.args?.[0])
+    .filter(({ method }) => method === "orderBy")
+    .map(({ args }) => args[0])
     .filter((field) => typeof field === "string" && !field.includes("."));
-  return steps.map((s) => {
-    if (s?.method !== "select") return s;
-    const args = Array.isArray(s.args) ? s.args.flat() : [];
-    if (args.length === 0) return s;
-    return { ...s, args: [...new Set(["id", ...ordered, ...args])] };
-  });
+  return steps.map((step) =>
+    step.method === "select" && step.args.length
+      ? { method: "select", args: [...new Set(["id", ...ordered, ...step.args.flat()])] }
+      : step,
+  );
 }
 
-export function prepareClientQuery(opts: PrepareClientQueryOptions): PreparedClientQuery {
-  const { ModelClass, scopeResult, rawSteps, modelByType, adapter, ctx } = opts;
-
-  const normalised = normaliseSteps(rawSteps);
-
-  // Peel `.expand(...)` projections off the recorded steps before SQL
-  // replay. Expand is a wire-shape directive, not a SQL operation;
-  // callers apply it after the row set lands (via `RefLoader` for
-  // immediate responses; via the subscription manager's per-emit
-  // hydrate for ongoing diffs).
-  const expandSpecs = parseExpandSpecs(extractExpandFields(normalised));
-  const expandResolved = validateExpandSpecs(expandSpecs, ModelClass, modelByType);
-  const picked = pickSelection(
-    ModelClass,
-    expandResolved.length > 0 ? stripExpandSteps(normalised) : normalised,
-  );
+export function prepareClientQuery({
+  ModelClass,
+  scopeResult,
+  rawSteps,
+  adapter,
+  ctx,
+}: PrepareClientQueryOptions): PreparedClientQuery {
+  const sent = parseSteps(rawSteps);
+  const specs = parseExpandSpecs(extractExpandFields(sent));
+  const expand = validateExpandSpecs(specs, ModelClass, adapter.modelsByType);
+  const picked = pickSelection(ModelClass, stripExpandSteps(sent));
   const steps = ensureKeysSelected(picked.steps);
-
-  const denied = deniedFields(ModelClass, ctx);
-  const query = adapter.queryFromClient(ModelClass, scopeResult, steps, ctx);
-
-  return { query, expandResolved, selection: picked.selection, steps, denied };
+  return {
+    query: adapter.queryFromClient(ModelClass, scopeResult, steps, ctx),
+    expand,
+    selection: picked.selection,
+    steps,
+    denied: deniedFields(ModelClass, ctx),
+  };
 }
 
-// ─── runQuerySubscription ────────────────────────────────────────────────────
-
-export interface RunQuerySubscriptionOptions {
-  /** Output of `prepareClientQuery` — the chains + resolved expand. */
-  prep: PreparedClientQuery;
-  /** Socket id the subscription is bound to. */
-  socketId: string;
-  /** Request user — passed to `hydrateExpansions` for `sanitize()`. */
-  user: { id: string } | null;
-  adapter: BackendAdapter;
-  /**
-   * Force the subscription cache to re-execute against the DB. The
-   * HTTP LIST handler sets this for `__forceRefresh: true` drift-poll
-   * requests; resync leaves it unset so the cached row set serves the
-   * first reconnect ack.
-   */
-  force?: boolean;
-}
-
-export interface RunQuerySubscriptionResult {
-  /** Sanitised, expand-hydrated rows ready to ship to the client. */
-  items: any[];
-  /** Subscription cache hash — the client subscribes to `query:${hash}`. */
-  hash: string;
-  /** Filter-matched row count without limit/offset, for pagination UI. */
-  totalCount: number;
-}
-
-export async function runQuerySubscription(
-  opts: RunQuerySubscriptionOptions,
-): Promise<RunQuerySubscriptionResult> {
-  const { prep, socketId, user, adapter, force = false } = opts;
-
-  if (!adapter.subscriptions) {
-    throw new Error(
-      "runQuerySubscription: BackendAdapter has no subscription manager — " +
-        "either call the helper from a socket-aware path only, or attach " +
-        "QuerySubscriptionManager via adapter.subscriptions.",
-    );
-  }
-
-  const { query, expandResolved, selection, steps } = prep;
-  return adapter.subscriptions.subscribe(
-    { socketId, query, expand: expandResolved, selection, steps, user },
-    { force },
-  );
-}
-
-// ─── runQueryStatic ──────────────────────────────────────────────────────────
-
-export interface RunQueryStaticOptions {
-  /** Output of `prepareClientQuery` — the chains + resolved expand. */
-  prep: PreparedClientQuery;
-  /** Request user — passed to model `sanitize()` and `hydrateExpansions`. */
-  user: { id: string } | null;
-  adapter: BackendAdapter;
-}
-
-export interface RunQueryStaticResult {
-  /** Sanitised, expand-hydrated rows ready to ship to the client. */
-  items: any[];
-  /** Filter-matched row count without limit/offset, for pagination UI. */
-  totalCount: number;
-}
-
-/**
- * Run the static (no-subscription) pipeline: plain find + sanitise +
- * expand hydrate, no `QuerySubscriptionManager` registration, no
- * `__queryHash` produced. The LIST handler uses this for the
- * non-socket fallback and for `__subscribe: false` requests; the
- * socket-RPC resync handler uses it for entries the client marked
- * static.
- */
-export async function runQueryStatic(opts: RunQueryStaticOptions): Promise<RunQueryStaticResult> {
-  const { prep, user } = opts;
-  const { query, expandResolved, selection } = prep;
-
-  const [rawItems, totalCount] = await Promise.all([query.find(), query.count()]);
-
-  // Sanitise to wire shape — mirrors routes.ts's `projectForWire`.
-  // Models that ship a `sanitize(user)` method honour their declared
-  // privateFields; the fallback covers test fixtures and oddball
-  // model implementations that don't define sanitize.
-  const items = await Promise.all(
-    rawItems.map((model) => projectForWire(model, user, selection)),
-  );
-
-  if (expandResolved.length > 0) {
-    // Never put projected rows into the request loader used by server code.
-    const loader = new RefLoader((type, ids) =>
-      opts.adapter.batchFindByType(type, ids, "client"),
-    );
-    await hydrateExpansions(items, expandResolved, loader, user);
-  }
-
+/** Reads a prepared query once, with no subscription: its rows as they go on the wire, and their count. */
+export async function runQueryStatic(
+  { query, expand, selection }: PreparedClientQuery,
+  user: { id: string } | null,
+  adapter: BackendAdapter,
+): Promise<{ items: any[]; totalCount: number }> {
+  const [rows, totalCount] = await Promise.all([query.find(), query.count()]);
+  const items = await Promise.all(rows.map((row) => projectForWire(row, user, selection)));
+  // A loader of its own: the request's loader hands server code whole rows, never projected ones.
+  const loader = new RefLoader((type, ids) => adapter.batchFindByType(type, ids, "client"));
+  await hydrateExpansions(items, expand, loader, user);
   return { items, totalCount };
 }

@@ -22,7 +22,7 @@
 import { betterAuth as createBetterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
 import { log } from "@parcae/backend";
-import { createAuthMiddleware, getOAuthState } from "better-auth/api";
+import { createAuthMiddleware, getOAuthState, isAPIError } from "better-auth/api";
 import { parseState } from "better-auth/oauth2";
 import { bearer } from "better-auth/plugins/bearer";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
@@ -240,6 +240,17 @@ export function betterAuth(config: BetterAuthConfig = {}): BetterAuthAdapter {
   let auth: any = null;
   let database: Pool | null = null;
   let ownsDatabase = false;
+
+  /** A refused token or cookie is nobody's; a fault of Better Auth's own throws. */
+  async function resolveSession(headers: Record<string, string>): Promise<AuthSession | null> {
+    try {
+      const session = await auth.api.getSession({ headers: new Headers(headers) });
+      return session && { user: session.user };
+    } catch (err) {
+      if (isAPIError(err) && err.statusCode < 500) return null;
+      throw err;
+    }
+  }
 
   const adapter: BetterAuthAdapter = {
     routes: null, // populated in setup()
@@ -468,33 +479,8 @@ export function betterAuth(config: BetterAuthConfig = {}): BetterAuthAdapter {
       );
     },
 
-    async resolveRequest(req: any): Promise<AuthSession | null> {
-      if (!auth) return null;
-
-      try {
-        const session = await auth.api.getSession({
-          headers: new Headers(req.headers as Record<string, string>),
-        });
-        if (!session?.user) return null;
-        return { user: session.user as { id: string; [key: string]: any } };
-      } catch {
-        return null;
-      }
-    },
-
-    async resolveToken(token: string): Promise<AuthSession | null> {
-      if (!auth) return null;
-
-      try {
-        const session = await auth.api.getSession({
-          headers: new Headers({ authorization: `Bearer ${token}` }),
-        });
-        if (!session?.user) return null;
-        return { user: session.user as { id: string; [key: string]: any } };
-      } catch {
-        return null;
-      }
-    },
+    resolveRequest: (req: any) => resolveSession(req.headers),
+    resolveToken: (token: string) => resolveSession({ authorization: `Bearer ${token}` }),
   };
 
   return adapter;

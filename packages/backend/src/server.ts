@@ -6,13 +6,12 @@
  */
 
 import { createServer } from "node:http";
-import { parse as parseUrl } from "node:url";
 import polka from "polka";
 import { Server as SocketServer } from "socket.io";
 import bodyParser, { type OptionsJson } from "body-parser";
 import type { Config } from "./config";
 import { timeRequest } from "./durations";
-import { ClientError, error } from "./helpers";
+import { ClientError, error, respondWithError } from "./helpers";
 import { log } from "./logger";
 
 export interface ServerContext {
@@ -23,14 +22,9 @@ export interface ServerContext {
 
 export interface ServerOptions {
   config: Config;
-  version: string;
   timed?: boolean;
 }
 
-/**
- * Create and configure the HTTP + WebSocket server.
- * Does NOT start listening — call server.listen() separately.
- */
 /**
  * JSON body-parser options for every app this factory builds. Exported so the
  * regression test exercises the real configuration instead of a copy that can
@@ -54,6 +48,7 @@ export const JSON_BODY_PARSER_OPTIONS: OptionsJson = {
   },
 };
 
+/** Creates the HTTP and WebSocket server; the caller makes it listen. */
 export function createServer_(options: ServerOptions): ServerContext {
   const { config, timed } = options;
 
@@ -66,26 +61,8 @@ export function createServer_(options: ServerOptions): ServerContext {
   const app = polka({
     onError: (err: unknown, req: any, res: any) => {
       if (res.writableEnded || res.finished) return;
-      // http-errors (body-parser: malformed JSON, oversize body, abort)
-      // carries a numeric 4xx status; collapsing those to 500 would make
-      // client garbage retryable and page whoever watches 5xx rates.
-      const httpStatus = (err as { status?: unknown })?.status;
-      const status =
-        err instanceof ClientError
-          ? err.status
-          : typeof httpStatus === "number" &&
-              httpStatus >= 400 &&
-              httpStatus < 500
-            ? httpStatus
-            : 500;
-      const message =
-        err instanceof ClientError
-          ? err.message
-          : status < 500
-            ? "Bad request"
-            : "An error occurred while processing your request";
-      log.error("[http] request failed:", req.method, req.url, err);
-      error(res, status, message);
+      if (!(err instanceof ClientError)) log.error("[http] request failed:", req.method, req.url, err);
+      respondWithError(res, err);
     },
     onNoMatch: (req: any, res: any) => {
       log.warn("[http] no route:", req.method, req.url);
@@ -97,16 +74,9 @@ export function createServer_(options: ServerOptions): ServerContext {
   app.use(bodyParser.json(JSON_BODY_PARSER_OPTIONS));
   app.use(bodyParser.urlencoded({ extended: true }));
 
-  // Polka's handler unconditionally sets req.query = querystring.parse(info.query),
-  // which flattens complex objects from socket RPC data. Restore the original
-  // structured query for socket calls, and fall back to URL parsing for HTTP.
+  // Polka reads the query from the URL. A GET over a socket sends the rest of it as an object.
   app.use((req: any, _res: any, next: any) => {
-    if (req._socketQuery) {
-      req.query = req._socketQuery;
-    } else if (!req.query || Object.keys(req.query).length === 0) {
-      const parsed = parseUrl(req.url || "", true);
-      req.query = parsed.query || {};
-    }
+    if (req._socketQuery) req.query = { ...req.query, ...req._socketQuery };
     next();
   });
 

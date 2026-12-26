@@ -66,7 +66,7 @@ export interface EventCaptureSpec<M = unknown> {
    */
   when?: (model: M, ctx: HookContext) => boolean | Promise<boolean>;
   /** Which lifecycle action(s) emit. Default `["create"]`. */
-  on?: Array<"create" | "save" | "update" | "patch">;
+  on?: Array<"create" | "save" | "patch">;
 }
 
 const MAX_DIMENSIONS_BYTES = 4 * 1024;

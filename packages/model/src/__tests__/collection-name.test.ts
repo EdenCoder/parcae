@@ -88,13 +88,9 @@ describe("collection-name parity (SDK ↔ backend route)", () => {
     expect(rows.map((r: any) => r.id)).toEqual(["1", "2"]);
   });
 
-  it("falls back to the naive `${type}s` key for an older backend", async () => {
-    // A newer SDK against a backend that still emits the naive key.
-    const transport = createRecordingTransport({
-      categorys: [{ id: "9" }],
-    });
-    const adapter = new FrontendAdapter(transport);
-    const rows = await adapter.query(Category as any).find();
-    expect(rows.map((r: any) => r.id)).toEqual(["9"]);
+  it("refuses an answer that holds no list", async () => {
+    const adapter = new FrontendAdapter(createRecordingTransport({ categorys: [{ id: "9" }] }));
+    await expect(adapter.query(Category as any).find()).rejects.toThrow("returned no categories");
+    await expect(adapter.query(Category as any).count()).rejects.toThrow("returned no total");
   });
 });

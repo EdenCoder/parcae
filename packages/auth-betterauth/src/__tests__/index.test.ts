@@ -57,3 +57,20 @@ describe("inferAdditionalFields", () => {
     );
   });
 });
+
+describe("resolveToken", () => {
+  it("throws when its database cannot answer, and calls nobody signed out", async () => {
+    const auth = betterAuth({ baseURL: "http://localhost:3000" });
+    await auth.setup({
+      userModel: User,
+      adapter: {},
+      config: {
+        DATABASE_URL: "postgres://postgres@127.0.0.1:1/none",
+        AUTH_SECRET: "a-secret-that-is-long-enough-for-a-test",
+      },
+    } as unknown as AuthSetupContext);
+
+    await expect(auth.resolveToken("token")).rejects.toThrow("ECONNREFUSED");
+    await auth.close?.();
+  });
+});

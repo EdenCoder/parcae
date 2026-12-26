@@ -1,13 +1,6 @@
 /**
- * Transaction context — AsyncLocalStorage frame for `withTransaction(...)`.
- *
- * Postgres owns model-change delivery through transactional NOTIFY. This
- * context only coordinates the active Knex handle and commit/rollback side
- * effects used by hooks.
- *
- * Nested `withTransaction` calls share the outermost frame so a
- * rollback at the outer level discards every inner write — savepoint
- * semantics on top of the knex transaction API.
+ * The transaction that work runs in, and what waits for its end. A nested `withTransaction` joins
+ * the outermost one, so a rollback there drops every inner write.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -34,13 +27,8 @@ const storage = new AsyncLocalStorage<TransactionFrame>();
 // ─── Transaction prelude ─────────────────────────────────────────────────────
 
 /**
- * Runs once per outermost transaction, before any statement in it.
- *
- * The framework has no opinion on what belongs here; it exists so an
- * application can attach transaction-local session state — an actor name
- * for audit triggers, a tenant id for RLS — that database-side code needs
- * but cannot derive. Nested `withTransaction` calls share the outermost
- * frame and therefore do not re-run it.
+ * Runs first in each outermost transaction. An app sets what its database code needs here, such as
+ * an actor for audit triggers or a tenant for row-level security.
  */
 export type TransactionPrelude = (trx: any) => Promise<void> | void;
 
@@ -92,20 +80,8 @@ export interface WithTransactionDeps {
 }
 
 /**
- * Run `fn` inside a knex transaction with a Parcae transaction frame.
- *
- * - Successful return → commit callbacks run.
- * - Thrown error → transaction rolls back and compensations run.
- * - Nested calls → share the outermost frame; inner commits don't flush.
- *
- * Example:
- * ```ts
- * await withTransaction({ knex: adapter.write }, async (trx) => {
- *   await Post.save({ ... }, { trx });
- *   await Tag.save({ ... }, { trx });
- *   // Postgres delivers both trigger notifications after commit.
- * });
- * ```
+ * Runs `fn` in a transaction, or in the one already open. What waits for the commit runs after it;
+ * a throw rolls back and runs the compensations.
  */
 export async function withTransaction<T>(
   deps: WithTransactionDeps,

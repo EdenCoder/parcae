@@ -1,36 +1,7 @@
 /**
- * Graceful shutdown for the @parcae/backend app.
- *
- * `app.stop()` (in `./app.ts`) collects every long-lived resource that
- * `app.start()` opened — Socket.IO + HTTP server, BullMQ workers via the
- * `QueueService`, PubSub Redis clients, Knex pools, cron timers, the
- * Postgres change bus — and hands them
- * here. We tear them down in a specific order:
- *
- *   1. Stop accepting new HTTP and WebSocket connections.
- *      (`io.close()` then await `httpServer.close()`)
- *   2. Stop schedulers and change-bus fan-out.
- *      Cron handlers continue to completion in-flight but won't tick
- *      again. The change bus closes its dedicated LISTEN connection and
- *      removes local listeners.
- *   3. Drain BullMQ workers with a bounded timeout.
- *      `queue.close()` waits for in-flight jobs to finish before it
- *      resolves; if a job is misbehaving we cap the wait so the process
- *      isn't held hostage. Any waiting time after the cap is wasted
- *      anyway — the workers will be SIGKILLed shortly.
- *   4. Close PubSub Redis clients.
- *      Done after queue drain because BullMQ's distributed coordination
- *      uses the same Redis instance; closing pubsub first can cause
- *      spurious "connection lost" errors during the drain.
- *   5. Destroy Knex pools.
- *      Done last because in-flight hooks/jobs may still need DB access
- *      during the drain. If `readDb === writeDb` (no read replica) we
- *      only destroy once.
- *
- * Errors at any step are caught and logged but never propagated. A slow
- * Redis disconnect must not prevent the DB pool from closing, etc. The
- * goal is to give every resource its best chance to clean up cleanly,
- * then exit.
+ * Closes what `app.start()` opened, in this order: no new connections, no new cron runs or changes,
+ * then the jobs under way get a bounded time to end, then Redis, which they use, and last the
+ * database. A step that fails is logged and does not stop the next.
  */
 
 import type { Server as SocketServer } from "socket.io";

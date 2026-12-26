@@ -190,6 +190,30 @@ describe('mounted React SDK hooks', () => {
     expect(fake.get).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a value set before the stored one arrived', async () => {
+    const fake = new FakeClient();
+    fake.session.resolve('user-a');
+    const stored = deferred<any>();
+    fake.get.mockReturnValueOnce(stored.promise);
+    let latest!: [string, (value: string) => Promise<void>, { isLoading: boolean }];
+    function Capture() {
+      latest = useSetting('theme', 'default');
+      return null;
+    }
+    await act(async () => {
+      renderer = create(
+        <ParcaeProvider client={asClient(fake)}>
+          <Capture />
+        </ParcaeProvider>,
+      );
+    });
+
+    await act(async () => latest[1]('dark'));
+    stored.resolve({ value: 'light' });
+    await act(async () => await stored.promise);
+    expect([latest[0], latest[2].isLoading]).toEqual(['dark', false]);
+  });
+
   it('returns a boolean from useSaving through the model external store', async () => {
     const model = new EventEmitter() as EventEmitter & { __savingCount: number };
     model.__savingCount = 0;

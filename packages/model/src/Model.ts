@@ -1,48 +1,18 @@
 /**
- * @parcae/model — Model Base Class
+ * The base class of every model. The instance holds its own data, and each write is explicit:
  *
- * The instance IS the data store. No Proxy wrapper, no write interception.
- * Writes are explicit primitives:
+ *   - `save()` upserts the whole document.
+ *   - `stage(ops)` applies RFC 6902 ops here only.
+ *   - `patch(ops)` stages the ops, then sends them.
+ *   - `flush()` sends what differs from `__serverSnapshot`, the row as the server last had it.
  *
- *   - save()        → upsert the entire current document. No diff, no
- *                     dirty-tracking. Used for creates and full-document
- *                     writes. Runs the adapter's "save" path (which on
- *                     the backend invokes "save" hooks).
+ * `"operations"` reports staged, patched and effective remote ops with the model's revision. A
+ * direct field write reports nothing.
  *
- *   - stage(ops)    → apply RFC 6902 ops locally and emit them without
- *                     persistence or write-state changes.
- *
- *   - patch(ops)    → stage RFC 6902 ops locally, then send them. Caller
- *                     knows exactly what changed. Already self-contained,
- *                     already tracks in-flight paths for server-echo
- *                     filtering.
- *
- *   - flush()       → compute the diff between `__serverSnapshot` and the
- *                     current local state, send as patches. Drop-in
- *                     replacement for the old "auto-save-dirty-fields"
- *                     behaviour, but computed on demand rather than
- *                     observed incrementally through a write trap.
- *
- * `__serverSnapshot` is the one piece of new state: a plain object holding
- * the last server-authoritative view of the document. It's set on
- * construction (from the fetch/create payload), refreshed by
- * `SYM_SERVER_MERGE` on server-initiated updates, and reapplied after
- * save() / patch() acks.
- *
- * `"operations"` synchronously reports staged, patched, and effective remote
- * RFC 6902 changes with the current model revision. Direct field writes do
- * NOT emit; use stage() / patch(), or flush() to persist them.
- *
- * Row data is immutable: write it with stage() / patch() or a top-level
- * assignment, never in place. Every write and merge copies only the path it
- * changes and keeps each equal value, so `===` says whether a value changed,
- * and the snapshot shares every value the server and the row agree on.
- *
- * `stage()` / `patch()` / `flush()` emit synchronously (optimistic UI relies on
- * the immediate update). `SYM_SERVER_MERGE` emits via a microtask-
- * batched queue — multiple per-row merges in a single server frame
- * coalesce into one render commit per instance. See
- * `scheduleChangeEmit` for the batching contract.
+ * Row data is immutable: write it with `stage()`, `patch()` or a top-level assignment, never in
+ * place. Every write and merge copies only the path it changes and keeps each equal value, so
+ * `===` says whether a value changed, and the snapshot shares every value on which the server and
+ * the row agree.
  */
 
 import { EventEmitter } from "eventemitter3";
@@ -52,13 +22,13 @@ import {
   same,
   share,
   patched,
-  dedupOps,
   pointerSegments,
   encodePointerSegment,
 } from "./patch";
 import {
   CHAINABLE_METHODS,
   extractExpandFields,
+  serializeQueryArgs,
   type DerivedField,
   type ModelAdapter,
   type ModelConstructor,
@@ -88,17 +58,17 @@ export function generateId(): string {
 // ─── Symbols for internal state (never collide with data properties) ─────────
 
 const SYM_ADAPTER = Symbol("parcae:adapter");
-/** Full RFC 6902 paths currently in-flight via patch(). Used by SYM_SERVER_MERGE and useQuery to skip server echoes for sub-paths the client just wrote. */
+/** How many writes of each RFC 6902 path are in flight. */
 const SYM_PATCHING = Symbol("parcae:patching");
-/** The last-known server-authoritative snapshot of this document. Refreshed on construction, save/patch ack, and SYM_SERVER_MERGE. flush() diffs against this. */
+/** The document as the server last had it. */
 const SYM_SNAPSHOT = Symbol("parcae:serverSnapshot");
-/** Temporary staging for constructor-provided data until subclass field initializers finish running. Consumed and deleted by the static factories via _apply(). */
+/** The constructor's data, until the subclass's field initializers have run and `_apply()` takes it. */
 const SYM_PENDING_DATA = Symbol("parcae:pendingData");
-/** Tail of the instance's single save/patch/flush write lane. */
+/** The last write that waits, so an instance sends one at a time. */
 const SYM_WRITE_LANE = Symbol("parcae:writeLane");
-/** Schema-known or wire-declared reference field names. */
+/** The ref fields that the schema or the row's `$field` keys name. */
 const SYM_REF_FIELDS = Symbol("parcae:refFields");
-/** Symbol marker carried by plain expanded projections. */
+/** Marks the plain object an expanded ref holds. */
 export const SYM_EXPANDED_REF = Symbol.for("parcae:expandedRef");
 
 const classAdapters = new WeakMap<ModelConstructor, ModelAdapter>();
@@ -115,67 +85,27 @@ const adapterWaiters = new Map<
   }
 >();
 
-/**
- * Atomically merge server-authoritative data onto this instance.
- *
- * Skips keys with pending local writes (SYM_PATCHING), deletes keys the
- * server no longer has, refreshes `__serverSnapshot`, and emits
- * `"change"` iff something actually changed. The emit is **batched**
- * via `scheduleChangeEmit`: multiple merges within one synchronous
- * tick coalesce into a single per-instance notification on the next
- * microtask. This is the hot path for `useQuery` list re-syncs;
- * synchronous emit there caused a render-storm freeze on large lists
- * (~500 rows × N subscribers each).
- *
- * Defined as a plain method — `this` identity is stable, so there's no
- * need for the old get-trap closure indirection.
- */
+/** Merges a server row: local edits since the snapshot stay, and what the server dropped goes. */
 export const SYM_SERVER_MERGE = Symbol("parcae:serverMerge");
 
-/** Apply server-authored RFC 6902 ops, including paths below expanded refs. */
+/** Applies the server's ops, those below an expanded ref too. */
 export const SYM_SERVER_PATCH = Symbol("parcae:serverPatch");
 
-/**
- * Monotonic version counter bumped on every `"change"` emit. Exported so
- * the SDK's `revision(row)` signal can read it.
- */
+/** Counts the changes of a row; the SDK's `revision(row)` reads it. */
 export const SYM_VERSION = Symbol("parcae:version");
 
 // ─── Batched `"change"` emission for server merges ───────────────────────────
 //
-// `SYM_SERVER_MERGE` is the hot path for server-driven updates: every
-// row in a `useQuery` list re-sync runs through it once, and each call
-// historically fired `this.emit("change")` synchronously. With a list
-// of N rows updating in one server frame (e.g. `expand("file")`
-// resolving 500 linked rows on initial load) that's N synchronous
-// emits in a tight loop — each fanning out to every
-// `useModelAtomic` / `useModel` listener subscribed to that row.
-// For dollhouse this is the difference between an editor that opens
-// in <1s and one that freezes for 10+s while React serially commits
-// hundreds of subscriber wakes.
-//
-// Buffer per-instance: each merge that actually changed something
-// inserts itself into the queue and schedules a microtask flush.
-// Repeat merges within the same tick coalesce (Set semantics). The
-// microtask drains the queue and emits `"change"` on each instance
-// once. React's `useSyncExternalStore`-backed hooks (`useModel`,
-// `useModelAtomic`) read the live `SYM_VERSION` on notify so the
-// batch's per-instance scalar values are already current.
-//
-// Other emit sites are unaffected: `patch()` keeps its synchronous
-// emit (user-initiated, one model, optimistic UI relies on
-// immediate update), and `remove` / `patching` / `saving` aren't
-// batched either.
+// One server frame can merge into every row of a list. Each row that changed emits once, in the
+// next microtask, so React commits the frame in one render. `patch()` emits at once: it is one
+// row, and optimistic UI waits for it.
 const pendingChangeEmits = new Set<Model>();
 let flushScheduled = false;
 
-function flushPendingChangeEmits(): void {
+/** Emits every waiting `"change"` now, for a caller that cannot wait for the microtask. */
+export function flushChangeEmits(): void {
   flushScheduled = false;
-  if (pendingChangeEmits.size === 0) return;
-  // Snapshot before iterating: a listener may trigger another merge
-  // (e.g. derived store mirror) and re-enqueue into the live Set.
-  // Drain into a local array so re-entry queues are picked up by
-  // the next microtask, not this one.
+  // A listener may merge again; that row waits for the next microtask.
   const drain = Array.from(pendingChangeEmits);
   pendingChangeEmits.clear();
   let firstError: unknown;
@@ -189,30 +119,11 @@ function flushPendingChangeEmits(): void {
   if (firstError !== undefined) throw firstError;
 }
 
-/**
- * Drain the deferred `"change"` emit queue synchronously.
- *
- * `SYM_SERVER_MERGE` schedules its `change` emit on the microtask
- * queue (see the batcher above). Most callers can rely on the
- * implicit drain — React's `useSyncExternalStore` consumes the
- * notification when the microtask runs, before the next render.
- *
- * Synchronous callers that need to observe the merge result
- * immediately (tests, server-side coordinators) use
- * `flushChangeEmits()` to force a drain right now without waiting
- * for the microtask scheduler.
- *
- * Safe to call repeatedly; a no-op when the queue is empty.
- */
-export function flushChangeEmits(): void {
-  flushPendingChangeEmits();
-}
-
 function scheduleChangeEmit(model: Model): void {
   pendingChangeEmits.add(model);
   if (!flushScheduled) {
     flushScheduled = true;
-    queueMicrotask(flushPendingChangeEmits);
+    queueMicrotask(flushChangeEmits);
   }
 }
 
@@ -248,7 +159,12 @@ const EVENTEMITTER_KEYS = new Set([
   "_eventsCount",
 ]);
 
-/** Properties that are part of the data but set through fixed code paths. */
+/** Whether an own key of an instance holds row data. */
+function isDataKey(key: string): boolean {
+  return !/^[_$]/.test(key) && !EVENTEMITTER_KEYS.has(key) && !INSTANCE_METHODS.has(key);
+}
+
+/** Data that the framework sets, so no diff holds it. */
 const SYSTEM_DATA_KEYS = new Set([
   "id",
   "type",
@@ -258,24 +174,9 @@ const SYSTEM_DATA_KEYS = new Set([
 ]);
 
 // ─── Lazy Query Chain ────────────────────────────────────────────────────────
-// Records query steps without needing an adapter. The adapter is resolved
-// lazily when a terminal method (.find(), .first(), .count()) is called.
-// This allows building queries before Model.use() is called (e.g. in React
-// component bodies before ParcaeProvider mounts).
-
-/**
- * Run `_apply()` on a freshly-constructed instance. Centralised so the
- * `instance as any` cast lives in exactly one place rather than every
- * static factory.
- */
-function applyInstance(instance: Model): void {
-  instance._apply();
-}
-
-/** Stamp the `__isNew` flag. Same centralisation rationale. */
-function markNew(instance: any, value: boolean): void {
-  instance.__isNew = value;
-}
+//
+// A chain records its steps and asks for the adapter only when it reads, so a React component can
+// build one before its provider mounts.
 
 function getBoundAdapter(
   modelClass: ModelConstructor,
@@ -336,32 +237,13 @@ function bindModelClass<T extends ModelConstructor>(
   return BoundModel as unknown as T;
 }
 
+/** The arguments as a key names them. A callback written for Knex's `this` cannot be recorded. */
 export function serializeLazyQueryArgs(args: any[]): any[] {
-  return args.map((arg) => {
-    if (typeof arg !== "function") return arg;
-    const nested: any[] = [];
-    const recorder: any = new Proxy(
-      {},
-      {
-        get: (_target, method: string | symbol) =>
-          (...innerArgs: any[]) => {
-            if (typeof method === "string") {
-              nested.push({
-                method,
-                args: serializeLazyQueryArgs(innerArgs),
-              });
-            }
-            return recorder;
-          },
-      },
-    );
-    try {
-      arg(recorder);
-    } catch {
-      return { __nested: "__opaque__" };
-    }
-    return { __nested: nested };
-  });
+  try {
+    return serializeQueryArgs(args);
+  } catch {
+    return [{ __nested: "__opaque__" }];
+  }
 }
 
 function lazyQuery<T extends Model>(
@@ -409,43 +291,14 @@ function lazyQuery<T extends Model>(
   return chain as QueryChain<WithRefs<T>>;
 }
 
-// ─── Patch helpers ──────────────────────────────────────────────────────────
+// ─── Row helpers ─────────────────────────────────────────────────────────────
 
-function prefixPatchOps(field: string, ops: readonly PatchOp[]): PatchOp[] {
-  const prefix = `/${encodePointerSegment(field)}`;
-  // boundary: spreading the fast-json-patch discriminated union preserves it.
-  return ops.map((op) => ({
-    ...op,
-    path: `${prefix}${op.path}`,
-    ...((op.op === "copy" || op.op === "move")
-      ? { from: `${prefix}${op.from}` }
-      : {}),
-  })) as PatchOp[];
-}
-
-/**
- * A JSON-safe deep copy of `value`: `Date` instances become ISO strings and
- * arrays/objects are cloned, matching `JSON.parse(JSON.stringify(value))`'s
- * own-enumerable traversal.
- */
+/** A deep copy of `value` that holds each `Date` as its ISO string. */
 export function dateSafeClone(value: any): any {
-  if (value === null || value === undefined) return value;
+  if (value === null || typeof value !== "object") return value;
   if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i++) {
-      out[i] = dateSafeClone(value[i]);
-    }
-    return out;
-  }
-  if (typeof value === "object") {
-    const out: Record<string, any> = {};
-    for (const key of Object.keys(value)) {
-      out[key] = dateSafeClone((value as any)[key]);
-    }
-    return out;
-  }
-  return value;
+  if (Array.isArray(value)) return value.map(dateSafeClone);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, dateSafeClone(item)]));
 }
 
 /**
@@ -501,7 +354,7 @@ function mergeServerWithLocalChanges(
   return localOps.length === 0 ? serverData : patched(serverData, localOps);
 }
 
-/** Return the top-level fields written by a batch of ops. */
+/** The top-level fields that `ops` write. */
 function topLevelKeys(ops: readonly PatchOp[]): Set<string> {
   const keys = new Set<string>();
   for (const op of ops) {
@@ -515,28 +368,23 @@ function topLevelKeys(ops: readonly PatchOp[]): Set<string> {
   }
   return keys;
 }
+
 // ─── Model Class ─────────────────────────────────────────────────────────────
 
 export class Model extends EventEmitter {
-  // ── Instance data — declared so TS knows about them; set in _apply() ─
-
+  // Set in `_apply()`.
   declare id: string;
   declare createdAt: Date | string;
   declare updatedAt: Date | string;
-  /** Temporary client-side ID for optimistic matching. Stored in JSONB overflow. */
+  /** The id a client gave a row before the server knew it. */
   declare tmp?: string;
 
-  /** Number of in-flight save/patch operations. 0 = idle. Consumed by useSaving. */
+  /** The writes in flight. */
   __savingCount: number = 0;
 
-  /** True if this instance has never been persisted (fresh Model.create()). */
+  /** Whether the server has never had this row. */
   __isNew: boolean = false;
 
-  // ── Symbol-keyed slots — declared here so TypeScript sees them on the
-  // class type regardless of how the module is resolved (package import,
-  // tsconfig path alias, or relative import). A `declare module "./Model"`
-  // augmentation does not propagate when the consumer resolves the module
-  // under a different specifier (e.g. `@parcae/model`).
   declare [SYM_ADAPTER]: ModelAdapter;
   declare [SYM_PATCHING]: Map<string, number>;
   declare [SYM_SNAPSHOT]: Record<string, any>;
@@ -548,18 +396,8 @@ export class Model extends EventEmitter {
   // ── Static ─────────────────────────────────────────────────────────
 
   /**
-   * Discriminator for this model class. Singular, lowercase, used for:
-   *   - the table name (`pluralize(type)` → `pluralize("post")` → `"posts"`)
-   *   - the auto-CRUD path (`/v1/{type}s`)
-   *   - the response shape key (`{ posts: [...] }`)
-   *   - the `type` field included in `sanitize()` / `toJSON()`
-   *     projections so polymorphic client code can route on it
-   *
-   * Lives ONLY on the constructor — there's no instance field by the
-   * same name. Read it from the static (`Post.type`) or, given an
-   * instance, via `(post.constructor as typeof Model).type`. The
-   * framework's projections do the static read internally, so client
-   * payloads still carry a `type` key as before.
+   * The model's name, singular and lowercase. `pluralize(type)` is its table, its route and the key
+   * of its list answers, and each projection of a row carries it as `type`.
    */
   static type: string = "";
   static path?: string;
@@ -576,40 +414,11 @@ export class Model extends EventEmitter {
   static searchFields?: string[];
   static managed: boolean = true;
   /**
-   * Field-level write protection. Listed columns are stripped from
-   * client request bodies before they're applied to the model in the
-   * auto-CRUD `POST` / `PUT` / `PATCH` routes. The framework hardcodes
-   * `id` / `createdAt` / `updatedAt` / `type` as always-protected on top
-   * of this list.
-   *
-   * Use for:
-   *   - Counter columns the framework or hooks own (`sceneCount`,
-   *     `viewCount`, `oCount`, …).
-   *   - Ownership refs that scope-update can't re-enforce — without
-   *     this, a client with update access can reassign the owning
-   *     `user` to a different account.
-   *   - State-machine fields that should only mutate through explicit
-   *     server-side flows (`organized`, `corrupt`, `generatingAt`).
-   *
-   * Server-side code can still write these fields directly via
-   * `model.x = …; await model.save()` — `readonly` only restricts the
-   * HTTP-driven entry points.
-   *
-   * Default is empty (no extra restrictions) so existing models stay
-   * backward-compatible.
+   * Fields that no client may write: counters, owners, and states only the server moves. The routes
+   * drop them from a body; `id`, `type` and the timestamps need no entry. Server code still writes them.
    */
   static readonly readonlyFields: readonly string[] = [];
-  /**
-   * Additional fields protected only after a row has been created.
-   * Auto-CRUD `POST` accepts these columns, while `PUT` strips them and
-   * `PATCH` rejects operations that target them. A resolver can vary the
-   * protected fields by request context. This lets applications define
-   * create-time identifiers or relationships without imposing any
-   * domain-specific field names at framework level.
-   *
-   * Server-side model writes are unaffected. Default is empty so existing
-   * models remain backward-compatible.
-   */
+  /** Fields that a client may set when it creates a row and never after: `PUT` drops them, `PATCH` refuses them. */
   static readonly updateReadonlyFields:
     | readonly string[]
     | ((ctx: ScopeContext) => readonly string[]) = [];
@@ -627,10 +436,7 @@ export class Model extends EventEmitter {
   /** @internal */
   static __schema?: SchemaDefinition;
 
-  /**
-   * Bind the default adapter for this constructor exactly once.
-   * Independent applications should use bind() instead of replacing it.
-   */
+  /** Sets the default adapter, once. A second one belongs to a class from `bind()`. */
   static use(adapter: ModelAdapter): void {
     const modelClass = this as unknown as ModelConstructor;
     const ownAdapter = classAdapters.get(modelClass);
@@ -643,10 +449,7 @@ export class Model extends EventEmitter {
     resolveAdapterWaiters();
   }
 
-  /**
-   * Return an adapter-bound constructor without mutating the source class.
-   * Static metadata is inherited and instances remain instanceof the source.
-   */
+  /** A subclass that uses `adapter`. */
   static bind<T extends typeof Model>(this: T, adapter: ModelAdapter): T {
     return bindModelClass(this as unknown as ModelConstructor, adapter) as T;
   }
@@ -672,18 +475,8 @@ export class Model extends EventEmitter {
   }
 
   // ── Static Query Methods ───────────────────────────────────────────
-  //
-  // Every method below uses `this: ModelConstructor<T>` so the typing
-  // closes via the call shape: `Scene.where(...)` binds T = Scene from
-  // `typeof Scene satisfies ModelConstructor<Scene>`. Hydration and query
-  // boundaries retain `WithRefs<T>`, surfacing the `$` raw-id accessors
-  // that `_apply()` installs at runtime.
 
-  /**
-   * Create a new, unsaved Model instance. Data provided here wins over
-   * any field-initializer defaults on the subclass (because _apply() runs
-   * AFTER the subclass's field initializers have fired).
-   */
+  /** A new row, not yet saved. `data` wins over the subclass's field initializers. */
   static create<T extends Model>(
     this: ModelConstructor<T>,
     data?: Record<string, any>,
@@ -692,27 +485,19 @@ export class Model extends EventEmitter {
       Model.getAdapter.call(this as unknown as typeof Model),
       data,
     );
-    applyInstance(instance);
-    markNew(instance, true);
+    instance._apply();
+    instance.__isNew = true;
     return instance as WithRefs<T>;
   }
 
-  /**
-   * Hydrate an instance from server/DB data. Used by adapters — the
-   * result is NOT marked `__isNew`, and `__serverSnapshot` is seeded
-   * from `data` so flush() knows there's nothing to send initially.
-   *
-   * Adapters are generic, but hydration still installs the `$` raw-id
-   * accessors, so retain them in the result type.
-   */
+  /** A row the server already has. */
   static hydrate<T extends Model>(
     this: ModelConstructor<T>,
     adapter: ModelAdapter,
     data: Record<string, any>,
   ): WithRefs<T> {
     const instance = new this(adapter, data);
-    applyInstance(instance);
-    markNew(instance, false);
+    instance._apply();
     return instance as WithRefs<T>;
   }
 
@@ -729,7 +514,7 @@ export class Model extends EventEmitter {
     this: ModelConstructor<T>,
     ...args: any[]
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).where(...args);
+    return lazyQuery(this).where(...args);
   }
 
   static whereRaw<T extends Model>(
@@ -737,7 +522,7 @@ export class Model extends EventEmitter {
     query: string,
     ...bindings: any[]
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereRaw(query, ...bindings);
+    return lazyQuery(this).whereRaw(query, ...bindings);
   }
 
   static whereIn<T extends Model>(
@@ -745,14 +530,14 @@ export class Model extends EventEmitter {
     column: string,
     values: any[],
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereIn(column, values);
+    return lazyQuery(this).whereIn(column, values);
   }
 
   static whereNot<T extends Model>(
     this: ModelConstructor<T>,
     ...args: any[]
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereNot(...args);
+    return lazyQuery(this).whereNot(...args);
   }
 
   static whereNotIn<T extends Model>(
@@ -760,100 +545,74 @@ export class Model extends EventEmitter {
     column: string,
     values: any[],
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereNotIn(column, values);
+    return lazyQuery(this).whereNotIn(column, values);
   }
 
   static whereNull<T extends Model>(
     this: ModelConstructor<T>,
     column: string,
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereNull(column);
+    return lazyQuery(this).whereNull(column);
   }
 
   static whereNotNull<T extends Model>(
     this: ModelConstructor<T>,
     column: string,
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).whereNotNull(column);
+    return lazyQuery(this).whereNotNull(column);
   }
 
   static select<T extends Model>(
     this: ModelConstructor<T>,
     ...columns: string[]
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).select(...columns);
+    return lazyQuery(this).select(...columns);
   }
 
   static count<T extends Model>(this: ModelConstructor<T>): Promise<number> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).count();
+    return lazyQuery(this).count();
   }
 
   static sum<T extends Model>(
     this: ModelConstructor<T>,
     column: string,
   ): Promise<number> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).sum(column);
+    return lazyQuery(this).sum(column);
   }
 
   static search<T extends Model>(
     this: ModelConstructor<T>,
     term: string,
   ): QueryChain<WithRefs<T>> {
-    return lazyQuery(this, [], [], getBoundAdapter(this)).search(term);
+    return lazyQuery(this).search(term);
   }
 
-  // ── Constructor ────────────────────────────────────────────────────
-  //
-  // The constructor does NOT apply `data` — that's deferred to `_apply()`
-  // because ES2022 class field initializers in the subclass run AFTER
-  // super() returns and would clobber anything set here. The static
-  // factories (`create` / `hydrate`) call `_apply()` after the full
-  // ctor chain (including subclass field initializers) has finished.
-  //
-  // Calling `new Post(adapter, data)` directly leaves the instance in a
-  // half-initialized state; use `Post.create()` / `Post.hydrate()` or
-  // the adapter instead.
-
+  /**
+   * Use `create()` or `hydrate()`. A subclass's field initializers run after this constructor and
+   * would overwrite the data, so `_apply()` applies it once they have.
+   */
   constructor(adapter: ModelAdapter, data?: Record<string, any>) {
     super();
     this[SYM_ADAPTER] = adapter;
     this[SYM_PATCHING] = new Map<string, number>();
     this[SYM_SNAPSHOT] = {};
     this[SYM_REF_FIELDS] = new Set();
-    (this as any)[SYM_VERSION] = 0;
+    this[SYM_VERSION] = 0;
     if (data) this[SYM_PENDING_DATA] = data;
   }
 
-  /**
-   * Apply staged constructor data on top of subclass field-initializer
-   * defaults, install ref-field accessors from the schema, and seed
-   * `__serverSnapshot`. Called exactly once by the static factories.
-   */
-  /** @internal */
+  /** @internal Puts the constructor's data over the field initializers. */
   _apply(): void {
     const data = this[SYM_PENDING_DATA] ?? {};
     delete this[SYM_PENDING_DATA];
 
-    // System fields — always set, even when `data` is empty, so a new
-    // instance always has a stable id / timestamps. `type` is NOT set
-    // on the instance: it's already on the constructor as a `static
-    // type`, so every read just goes through `this.constructor.type`.
-    // Storing it twice burns one field per instance (and one key per
-    // serialised payload) for no benefit.
+    // Always set, so a new instance has an id and timestamps. `type` lives on the constructor.
     const nowIso = new Date().toISOString();
-    (this as any).id = data.id ?? generateId();
-    (this as any).createdAt = data.createdAt ?? nowIso;
-    (this as any).updatedAt = data.updatedAt ?? nowIso;
-    if (data.tmp !== undefined) (this as any).tmp = data.tmp;
+    this.id = data.id ?? generateId();
+    this.createdAt = data.createdAt ?? nowIso;
+    this.updatedAt = data.updatedAt ?? nowIso;
+    if (data.tmp !== undefined) this.tmp = data.tmp;
 
-    // Identify ref fields up front. We install their getter/setter
-    // accessors BEFORE writing non-ref user data so the ref slots
-    // never go through a data-property phase that would have to be
-    // converted (with a hidden-class transition) on the way out.
-    // Subclass field initializers like `author: Ref<Author> | null = null`
-    // may have already written a data property — `defineProperty`
-    // overrides cleanly, so we still avoid the deopt-inducing
-    // `delete + defineProperty` pattern of the previous design.
     const schema = (this.constructor as typeof Model).__schema;
     const refFields = new Set<string>();
     if (schema) {
@@ -863,13 +622,11 @@ export class Model extends EventEmitter {
         }
       }
     } else {
-      // Expanded wire rows carry both `field: { id, ... }` and `$field: id`.
-      // That explicit pair is enough to recover ref semantics without shipping
-      // the backend's schema resolver to the client.
+      // A client has no schema, but a row on the wire names each ref twice: `field` and `$field`.
       for (const key of Object.keys(data)) {
         if (!key.startsWith("$") || key.length === 1) continue;
         const field = key.slice(1);
-        if (Object.prototype.hasOwnProperty.call(data, field)) refFields.add(field);
+        if (Object.hasOwn(data, field)) refFields.add(field);
       }
     }
     this[SYM_REF_FIELDS] = refFields;
@@ -880,45 +637,18 @@ export class Model extends EventEmitter {
       );
     }
 
-    // Apply provided non-system, non-ref data. These OVERWRITE subclass
-    // field defaults because we're running after the subclass's field
-    // initializers finished. `type` is in SYSTEM_DATA_KEYS so old
-    // payloads (e.g. a JSON snapshot from before the field was
-    // dropped) don't accidentally write a stale type onto the
-    // instance. Ref fields are skipped — their values were already
-    // consumed into the accessor closures above. `$`-prefixed keys are
-    // skipped too: that namespace belongs to the raw-id accessors
-    // installed above, so a stray `$field` key in the payload (e.g. a
-    // leaked DB column or an over-eager serializer) would otherwise
-    // write through the accessor's setter and clobber the ref id the
-    // ref loop just installed.
+    // The rest overwrites the field initializers. A `$field` key would write its ref through the
+    // raw-id accessor's setter, so it is left out.
     for (const [key, value] of Object.entries(data)) {
-      if (SYSTEM_DATA_KEYS.has(key)) continue;
-      if (refFields.has(key)) continue;
-      // Skip `$`-prefixed keys — these are runtime raw-id accessors
-      // installed by _installRefField. A stale `$user` column lingering
-      // in the DB (pre-migration) would clobber the ref state's raw slot
-      // through the accessor's setter, wiping the real value.
-      if (key.startsWith("$")) continue;
+      if (SYSTEM_DATA_KEYS.has(key) || refFields.has(key) || key.startsWith("$")) continue;
       (this as any)[key] = value;
     }
 
-    // Install synchronized `$key = key?.id ?? key ?? null` accessors for
-    // schema-free clients and field-initializer defaults. Typed callers only
-    // see accessors for `Ref<Model>` fields through `WithRefs<T>`; the broader
-    // runtime fallback keeps hydration correct when client schema is absent.
+    // Without a schema any field may be a ref, so each gets its `$field`.
     for (const key of Object.keys(this)) {
-      if (SYSTEM_DATA_KEYS.has(key) || key.startsWith("_") || key.startsWith("$")) continue;
-      if (EVENTEMITTER_KEYS.has(key) || INSTANCE_METHODS.has(key)) continue;
-      this._installRawAccessor(key);
+      if (isDataKey(key) && !SYSTEM_DATA_KEYS.has(key)) this._installRawAccessor(key);
     }
 
-    // Seed the server snapshot from the fully-applied state. For a
-    // fresh create() the server doesn't actually know about this
-    // record yet (snapshot represents "nothing persisted"), but
-    // __isNew routes flush() → save() in that case, so the snapshot
-    // contents don't matter until after the first save ack refreshes
-    // it. For hydrate() the snapshot correctly mirrors the server.
     this[SYM_SNAPSHOT] = this.__data;
   }
 
@@ -938,32 +668,19 @@ export class Model extends EventEmitter {
   }
 
   private _markExpandedRef(value: Record<string, any>): Record<string, any> {
-    if ((value as any)[SYM_EXPANDED_REF] === true) return value;
-    try {
-      Object.defineProperty(value, SYM_EXPANDED_REF, {
-        configurable: true,
-        enumerable: true,
-        value: true,
-      });
-      return value;
-    } catch {
-      const copy = { ...value };
-      Object.defineProperty(copy, SYM_EXPANDED_REF, {
-        enumerable: true,
-        value: true,
-      });
-      return copy;
-    }
+    if (SYM_EXPANDED_REF in value) return value;
+    const owned = Object.isExtensible(value) ? value : { ...value };
+    return Object.defineProperty(owned, SYM_EXPANDED_REF, {
+      configurable: true,
+      enumerable: true,
+      value: true,
+    });
   }
 
-  /**
-   * Install the synchronized raw-value companion used by ref fields, once
-   * per class on its prototype: the accessor reads `this`, so every object
-   * built on the prototype projects its raw ids, a clone included.
-   */
+  /** Puts `$field`, the raw id of `field`, on the prototype, so a clone of the row has it too. */
   private _installRawAccessor(field: string): void {
     const prototype = Object.getPrototypeOf(this);
-    if (Object.prototype.hasOwnProperty.call(prototype, `$${field}`)) return;
+    if (Object.hasOwn(prototype, `$${field}`)) return;
     Object.defineProperty(prototype, `$${field}`, {
       configurable: true,
       enumerable: false,
@@ -979,18 +696,11 @@ export class Model extends EventEmitter {
 
   // ── Data Access (for adapters / serialization) ──────────────────────
 
-  /**
-   * Plain-object snapshot of this instance's data. Filters out methods,
-   * EventEmitter internals, underscore-prefixed fields, and `$field`
-   * accessors. Ref fields serialize to their raw id.
-   */
+  /** The row as a plain object, each ref as its raw id. */
   get __data(): Record<string, any> {
     const data: Record<string, any> = {};
     for (const key of Object.keys(this)) {
-      if (EVENTEMITTER_KEYS.has(key)) continue;
-      if (INSTANCE_METHODS.has(key)) continue;
-      if (key.startsWith("_")) continue;
-      if (key.startsWith("$")) continue;
+      if (!isDataKey(key)) continue;
       const value = (this as any)[key];
       if (
         !this[SYM_REF_FIELDS].has(key) &&
@@ -1000,7 +710,6 @@ export class Model extends EventEmitter {
         this._installRawAccessor(key);
       }
       if (this[SYM_REF_FIELDS].has(key)) {
-        // Read the raw id directly; the field may hold an expanded object.
         data[key] = (this as any)[`$${key}`];
       } else {
         data[key] = value;
@@ -1015,77 +724,42 @@ export class Model extends EventEmitter {
     }
   }
 
-  /** @internal — full RFC 6902 paths currently in-flight via patch() */
+  /** @internal The RFC 6902 paths in flight. */
   get __patchingPaths(): ReadonlySet<string> {
     return new Set(this[SYM_PATCHING].keys());
   }
 
-  /** @internal — last server-authoritative view; what flush() diffs against */
+  /** @internal */
   get __serverSnapshot(): Readonly<Record<string, any>> {
     return this[SYM_SNAPSHOT];
   }
 
-  /** @internal — adapter-only. `hydrate()` seeds the snapshot from the
-   * data it's given, which for a save's captured operation model is the
-   * POST-edit state; the backend adapter uses this to re-seed the
-   * captured model with the caller's true pre-save snapshot so save
-   * hooks can diff before → after. */
+  /** @internal The backend sets it to the row before a save, so a hook can compare the two. */
   set __serverSnapshot(data: Readonly<Record<string, any>>) {
     this[SYM_SNAPSHOT] = { ...data };
   }
 
-  // ── Dot-path Accessors ──────────────────────────────────────────────
-
-  /**
-   * Read a nested field by dot-path. Pure read — no I/O, no events.
-   *
-   *   project.get("blocks.abc.image.url")
-   */
+  /** The value at a dot path: `project.get("blocks.abc.image.url")`. */
   get<V = unknown>(path: string): V | undefined {
     if (!path) return undefined;
-    const parts = path.split(".");
-    let cur: any = this;
-    for (const p of parts) {
-      if (cur == null) return undefined;
-      cur = cur[p];
-    }
-    return cur as V;
+    return path.split(".").reduce<any>((value, key) => value?.[key], this);
   }
 
   // ── Persistence ──────────────────────────────────────────────────────
 
-  /**
-   * Upsert the entire current document to the server. No diffing, no
-   * dirty-tracking — the adapter receives an immutable snapshot of the
-   * document captured when save() was called.
-   *
-   * Runs the adapter's "save" pipeline (on the backend: "create" /
-   * "save" hooks, full INSERT ... ON CONFLICT MERGE).
-   */
+  /** Upserts the whole document as it is now, whatever changes while the write waits. */
   save(): Promise<void> {
-    (this as any).updatedAt = new Date().toISOString();
+    this.updatedAt = new Date().toISOString();
     const data = this.__data;
     return this._enqueueWrite(() => this._writeSave(data));
   }
 
-  /**
-   * Apply a batch of RFC 6902 ops locally without persisting it or entering
-   * patching/saving state. Emits `"operations"`, then `"change"`,
-   * synchronously for optimistic consumers.
-   */
+  /** Applies RFC 6902 ops here and sends nothing. Emits `"operations"`, then `"change"`, at once. */
   stage(rawOps: PatchOp[]): void {
     this._applyLocalOperations(rawOps);
   }
 
-  /**
-   * Apply a batch of RFC 6902 ops locally (optimistic) and send them to
-   * the server. Emits `"change"` synchronously before the server
-   * round-trip so UI updates immediately.
-   *
-   * In-flight op paths are recorded in `__patchingPaths` so the
-   * subscription layer can skip echoes of its own writes for the
-   * specific sub-paths still in flight.
-   */
+  /** Stages RFC 6902 ops, then sends them. */
   patch(rawOps: PatchOp[]): Promise<void> {
     const ops = this._applyLocalOperations(rawOps);
     if (ops.length === 0) return Promise.resolve();
@@ -1099,18 +773,12 @@ export class Model extends EventEmitter {
 
   private _applyLocalOperations(rawOps: PatchOp[]): PatchOp[] {
     if (rawOps.length === 0) return [];
-    // Normalize: drop ops whose path lives UNDER another `remove`
-    // op in the same batch. Without this, fast-json-patch crashes
-    // on the sub-path op when its parent has just been removed.
-    // Callers can freely compose helpers — the framework keeps the
-    // batch consistent. See `patch.ts:dedupOps` for the contract. The
-    // row owns its copy of the values the ops carry.
-    const ops = structuredClone(dedupOps(rawOps)) as PatchOp[];
-    if (ops.length === 0) return ops;
+    // The row owns its copy of the values the ops carry.
+    const ops = structuredClone(rawOps);
 
     this._copyPatchedTopLevels(patched(this.__data, ops), ops);
 
-    (this as any)[SYM_VERSION] = (this as any)[SYM_VERSION] + 1;
+    this[SYM_VERSION]++;
     this._emitOperations(ops, "local");
     this.emit("change");
     return ops;
@@ -1149,7 +817,7 @@ export class Model extends EventEmitter {
       if (serverData) {
         this[SYM_SERVER_MERGE](serverData, data);
       } else {
-        this._replaceServerSnapshot(data);
+        this.__serverSnapshot = data;
       }
       this.__isNew = false;
       this.emit("saved", this);
@@ -1194,7 +862,7 @@ export class Model extends EventEmitter {
       if (serverData) {
         this[SYM_SERVER_MERGE](serverData, expectedData);
       } else {
-        this._replaceServerSnapshot(expectedData);
+        this.__serverSnapshot = expectedData;
       }
       this.emit("patched", this);
     } finally {
@@ -1207,7 +875,7 @@ export class Model extends EventEmitter {
     ops: readonly PatchOp[],
   ): void {
     for (const key of topLevelKeys(ops)) {
-      if (Object.prototype.hasOwnProperty.call(snapshot, key)) {
+      if (Object.hasOwn(snapshot, key)) {
         (this as any)[key] = snapshot[key];
       } else {
         delete (this as any)[key];
@@ -1215,58 +883,34 @@ export class Model extends EventEmitter {
     }
   }
 
-  private _replaceServerSnapshot(data: Record<string, any>): void {
-    this[SYM_SNAPSHOT] = { ...data };
-  }
-
   /**
-   * Diff `__serverSnapshot` against the current local state, send the
-   * delta as a patch. Drop-in replacement for the old "just save
-   * whatever I changed" flow — but computed explicitly on demand rather
-   * than observed through a write trap.
-   *
-   * For a still-new instance (no server-side record yet), this routes
-   * to `save()` because a PATCH to a nonexistent id would 404.
-   *
-   * No-op when the diff is empty.
-   *
-   * All flushes share the same write lane as save() and patch(). A queued
-   * flush computes its diff only after prior writes acknowledge, so it
-   * captures edits made while those writes were awaiting the adapter.
-   *
-   * `SYSTEM_DATA_KEYS` (`id`, `type`, `createdAt`, `updatedAt`, `tmp`)
-   * are framework-managed and never in the diff: the schema resolver
-   * excludes them from `__schema`, so the backend adapter would reject
-   * their ops as unknown columns. The snapshot shares every value the
-   * row did not change, so the diff walks only what did.
+   * Sends what differs from `__serverSnapshot`, or the whole row when the server never had it. It
+   * compares after the writes before it are done, so it holds the edits made while they ran.
    */
   flush(): Promise<void> {
-    return this._enqueueWrite(() => this._doFlush());
+    return this._enqueueWrite(() => this._writeDiff());
   }
 
-  /** @internal — one-shot body of `flush()`. Computes the diff and
-   * delegates directly to the active write lane. */
-  private async _doFlush(): Promise<void> {
+  private async _writeDiff(): Promise<void> {
     if (this.__isNew) {
-      (this as any).updatedAt = new Date().toISOString();
+      this.updatedAt = new Date().toISOString();
       return this._writeSave(this.__data);
     }
 
     const owned = (data: Record<string, any>) =>
       Object.fromEntries(Object.entries(data).filter(([key]) => !SYSTEM_DATA_KEYS.has(key)));
-    const ops = diff(owned(this[SYM_SNAPSHOT] ?? {}), owned(this.__data));
+    const ops = diff(owned(this[SYM_SNAPSHOT]), owned(this.__data));
     if (ops.length === 0) return;
     const expectedData = this.__data;
     const paths = this._beginPatch(ops);
-    (this as any)[SYM_VERSION] = (this as any)[SYM_VERSION] + 1;
+    this[SYM_VERSION]++;
     this.emit("change");
     return this._writePatch(ops, expectedData, paths);
   }
 
   /**
-   * Atomically merge a server row while replaying local edits made after the
-   * supplied baseline. Write acknowledgements use their outbound payload as
-   * that baseline; fetches and subscriptions use the prior server snapshot.
+   * Local edits made after `expectedData` stay. For the answer to a write that is what the write
+   * sent; for any other row it is the snapshot.
    */
   [SYM_SERVER_MERGE](
     serverValue: Record<string, any> | Model,
@@ -1285,7 +929,7 @@ export class Model extends EventEmitter {
     for (const key of Object.keys(incomingData)) {
       if (!key.startsWith("$") || key.length === 1) continue;
       const field = key.slice(1);
-      if (Object.prototype.hasOwnProperty.call(incomingData, field)) refFields.add(field);
+      if (Object.hasOwn(incomingData, field)) refFields.add(field);
     }
     this[SYM_REF_FIELDS] = refFields;
     const authoritativeData: Record<string, any> = { ...expectedData };
@@ -1294,7 +938,7 @@ export class Model extends EventEmitter {
       if (key.startsWith("$")) continue;
       if (refFields.has(key)) {
         const rawKey = `$${key}`;
-        const refValue = Object.prototype.hasOwnProperty.call(incomingData, rawKey)
+        const refValue = Object.hasOwn(incomingData, rawKey)
           ? incomingData[rawKey]
           : value;
         authoritativeData[key] =
@@ -1330,7 +974,7 @@ export class Model extends EventEmitter {
             incoming = source;
           } else if (
             !sourceModel &&
-            Object.prototype.hasOwnProperty.call(incomingData, `$${key}`) &&
+            Object.hasOwn(incomingData, `$${key}`) &&
             source == null &&
             authoritativeData[key] != null
           ) {
@@ -1384,11 +1028,7 @@ export class Model extends EventEmitter {
     }
 
     for (const key of Object.keys(this)) {
-      if (SYSTEM_DATA_KEYS.has(key)) continue;
-      if (INSTANCE_METHODS.has(key)) continue;
-      if (EVENTEMITTER_KEYS.has(key)) continue;
-      if (key.startsWith("_") || key.startsWith("$")) continue;
-      if (mergedKeys.has(key)) continue;
+      if (!isDataKey(key) || SYSTEM_DATA_KEYS.has(key) || mergedKeys.has(key)) continue;
       if (refFields.has(key)) {
         if (!removedFields?.has(key)) continue;
         if ((this as any)[key] != null) {
@@ -1414,7 +1054,7 @@ export class Model extends EventEmitter {
     this[SYM_SNAPSHOT] = snapshot;
 
     if (didChange) {
-      (this as any)[SYM_VERSION] = (this as any)[SYM_VERSION] + 1;
+      this[SYM_VERSION]++;
       if (before) {
         const ops = diff(before, this.__data);
         if (ops.length > 0) this._emitOperations(ops, "remote");
@@ -1427,7 +1067,8 @@ export class Model extends EventEmitter {
 
   [SYM_SERVER_PATCH](ops: readonly PatchOp[]): this {
     const outerOps: PatchOp[] = [];
-    const refOps = new Map<string, PatchOp[]>();
+    /** The ops below each loaded ref, as sent and relative to the ref. */
+    const refOps = new Map<string, { sent: PatchOp[]; below: PatchOp[] }>();
 
     for (const op of ops) {
       const segments = pointerSegments(op.path);
@@ -1450,35 +1091,34 @@ export class Model extends EventEmitter {
           ? { from: from.slice(from.indexOf("/", 1)) }
           : {}),
       } as PatchOp;
-      const grouped = refOps.get(segments[0]!);
-      if (grouped) grouped.push(relative);
-      else refOps.set(segments[0]!, [relative]);
+      const grouped = refOps.get(segments[0]!) ?? { sent: [], below: [] };
+      grouped.sent.push(op);
+      grouped.below.push(relative);
+      refOps.set(segments[0]!, grouped);
     }
 
     let didRefChange = false;
     const changedRefOps: PatchOp[] = [];
-    for (const [field, patches] of refOps) {
+    for (const [field, { sent, below }] of refOps) {
+      const base = `/${encodePointerSegment(field)}`;
       const loaded = (this as any)[field];
       if (loaded instanceof Model) {
         const previous = loaded.__data;
         const previousVersion = loaded[SYM_VERSION];
-        loaded[SYM_SERVER_PATCH](patches);
-        const effective = diff(previous, loaded.__data);
+        loaded[SYM_SERVER_PATCH](below);
+        const effective = diff(previous, loaded.__data, base);
         if (loaded[SYM_VERSION] !== previousVersion) {
           didRefChange = true;
-          changedRefOps.push(
-            ...prefixPatchOps(field, effective.length > 0 ? effective : patches),
-          );
+          changedRefOps.push(...(effective.length > 0 ? effective : sent));
         }
         continue;
       }
-      if (!loaded || typeof loaded !== "object") continue;
-      const next = patched(loaded, patches);
-      const effective = diff(loaded, next);
+      const next = patched(loaded, below);
+      const effective = diff(loaded, next, base);
       if (effective.length > 0) {
         this._installRefField(field, next);
         didRefChange = true;
-        changedRefOps.push(...prefixPatchOps(field, effective));
+        changedRefOps.push(...effective);
       }
     }
 
@@ -1522,7 +1162,7 @@ export class Model extends EventEmitter {
     }
     if (didRefChange) {
       if (this[SYM_VERSION] === previousVersion) {
-        (this as any)[SYM_VERSION] = previousVersion + 1;
+        this[SYM_VERSION]++;
         scheduleChangeEmit(this);
       }
       if (changedRefOps.length > 0) {
@@ -1537,11 +1177,11 @@ export class Model extends EventEmitter {
     this.emit("removed", this);
   }
 
-  /** Re-fetch from the adapter and merge via SYM_SERVER_MERGE. */
+  /** Reads the row again and merges it. */
   async refresh(): Promise<void> {
     const fresh = await this[SYM_ADAPTER].findById(
       this.constructor as ModelConstructor,
-      (this as any).id,
+      this.id,
     );
     if (fresh) {
       this[SYM_SERVER_MERGE]((fresh as any).__data);
@@ -1563,41 +1203,22 @@ export class Model extends EventEmitter {
       }
     }
     for (const field of this[SYM_REF_FIELDS]) {
-      if (Object.prototype.hasOwnProperty.call(out, field)) {
+      if (Object.hasOwn(out, field)) {
         out[`$${field}`] = out[field];
       }
     }
     return out;
   }
 
-  /**
-   * Plain-object projection of this instance. UNLIKE `sanitize()` this
-   * does NOT honour `privateFields` — `toJSON` is used internally by
-   * the framework (subscription deltas, hook payloads, the
-   * `__serverSnapshot` source-of-truth) where all columns are needed.
-   * Don't expose `toJSON()` to clients directly; use `sanitize()` from
-   * route handlers.
-   */
+  /** Every column, `privateFields` too. A client gets `sanitize()`. */
   toJSON(): Record<string, any> {
     return {
       type: (this.constructor as typeof Model).type,
       ...this.__data,
     };
   }
-
 }
 
-/**
- * Adds typed `$`-prefixed raw-id accessors for all reference fields.
- * The accessor installation in `_apply()` provides these at runtime —
- * this type just surfaces them to TypeScript so no casting is needed.
- *
- * The mapped type extracts the Model member from `Ref<Model> | null`, so
- * nullable refs still surface their `$field` accessor.
- * `any` is excluded so untyped JSON fields do not accidentally gain a
- * fictitious `$field` accessor. Nullable/optional refs include `null`; required
- * refs stay `string` so their model declaration remains the source of truth.
- */
 type IsAny<T> = 0 extends 1 & T ? true : false;
 /**
  * The Model half of a `Ref<X>` union. The projection member is dropped
@@ -1661,6 +1282,10 @@ export type ExpandedRef<T extends Model> = {
 /** A reference is a raw id, assigned Model, or inline wire projection. */
 export type Ref<T extends Model> = T | ExpandedRef<T> | string;
 
+/**
+ * `T` with the typed `$field` accessors that `_apply()` installs for its refs. A ref that may be
+ * null has a `$field` that may be null. An `any` field gets none, for it may hold plain JSON.
+ */
 export type WithRefs<T extends Model> = T & {
   // Base Model members (id, timestamps, every method) can never be
   // refs; excluding them upfront skips a ReferenceTarget evaluation

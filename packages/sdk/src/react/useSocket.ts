@@ -1,23 +1,5 @@
 "use client";
 
-/**
- * useSocket() — React hook for raw Socket.IO event communication.
- *
- * Provides `emit()` for sending events and `on()` / `off()` for listening.
- * All events go through the existing authenticated Socket.IO connection.
- *
- * @example
- * ```tsx
- * const socket = useSocket();
- *
- * useEffect(() => {
- *   return socket.on("chat:chunk", (data) => console.log(data));
- * }, []);
- *
- * socket.emit("chat:message", { text: "hello" });
- * ```
- */
-
 import { useMemo } from "react";
 import { useParcae } from "./context";
 
@@ -30,6 +12,7 @@ export interface SocketHook {
   off: (event: string, handler?: (...args: any[]) => void) => void;
 }
 
+/** Your own events, on the same signed-in connection. */
 export function useSocket(): SocketHook {
   const client = useParcae();
   return useMemo(

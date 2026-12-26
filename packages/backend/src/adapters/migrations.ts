@@ -40,7 +40,7 @@ import {
   effectFromMeta,
   effectLabel,
   ensureMetaTable,
-  extractRowCount,
+  rowCountOf,
   readMetaRows,
   sha256File,
   verifyChecksums,
@@ -58,7 +58,7 @@ export const MIGRATIONS_TABLE = "parcae_migrations";
  * any driver-reported row counts. Exported so counting behaviour can be unit
  * tested without a full migration run.
  */
-export function attachEffectTracking(knex: Knex): {
+function attachEffectTracking(knex: Knex): {
   detach(): { writes: number; rowsAffected: number };
 } {
   let writes = 0;
@@ -84,9 +84,8 @@ export function attachEffectTracking(knex: Knex): {
     const kind = classifyStatement(sql);
     if (kind === "noise" || kind === "read") return;
     writes += 1;
-    // Prefer the raw pg response captured before Knex post-processing.
-    const rc = extractRowCount(response, q.response ?? q.context, sql);
-    if (typeof rc === "number" && rc > 0) rowsAffected += rc;
+    // Knex has already turned `response` into rows; the driver's own answer has the count.
+    rowsAffected += rowCountOf(q.response) ?? rowCountOf(response) ?? 0;
   };
 
   knex.on("query", onQuery);
@@ -303,7 +302,6 @@ export interface RunMigrationsResult {
  * Safe to call with an empty registry — no-ops and creates no tables.
  *
  * Throws if:
- *   - Two migrations share the same name (defensive re-check).
  *   - An already-applied migration's file has been edited (checksum drift),
  *     unless `allowChecksumDrift` is true.
  *   - A migration throws inside its up() — Knex halts and rolls back the
@@ -318,14 +316,6 @@ export async function runMigrations(
   const sorted = [...opts.entries].sort((a, b) =>
     a.name.localeCompare(b.name),
   );
-
-  const seen = new Set<string>();
-  for (const entry of sorted) {
-    if (seen.has(entry.name)) {
-      throw new Error(`[parcae] duplicate migration name: "${entry.name}"`);
-    }
-    seen.add(entry.name);
-  }
 
   // Ensure the meta table exists BEFORE we try to read/write it. Knex's
   // migration table is created by `migrate.latest()` on first run, so it may

@@ -333,7 +333,7 @@ function PostList() {
 
 `useQuery` is realtime. Row triggers publish compact `LISTEN/NOTIFY` messages after commit; every API process refreshes the affected cache from the primary and pushes surgical diffs (`add`, `remove`, `update`) to its clients. Safe updates fetch only the changed row or expansion, while membership/order changes and reconnect gaps fall back to a full scoped query. Redis is not in the model-change path.
 
-Other hooks: `useApi`, `useSDK`, `useSetting`, `useConnectionStatus`.
+Other hooks: `useApi`, `useParcae`, `useSession`, `useConnection`, `useSetting`.
 
 ## Configuration
 

@@ -15,7 +15,7 @@ import {
   effectFromMeta,
   effectLabel,
   ensureMetaTable,
-  extractRowCount,
+  rowCountOf,
   readMetaRows,
   sha256File,
   verifyChecksums,
@@ -452,19 +452,11 @@ describe("buildListing", () => {
     expect(classifyStatement("SAVEPOINT sp1")).toBe("noise");
   });
 
-  it("extractRowCount reads Postgres response shapes", () => {
-    expect(extractRowCount({ rowCount: 5 })).toBe(5);
-    expect(extractRowCount(null, { rowCount: 5 })).toBe(5);
-    // SELECT-shaped and unrelated dialect responses are ignored.
-    expect(extractRowCount([{ id: 1 }, { id: 2 }])).toBeNull();
-    expect(extractRowCount({ changes: 7 })).toBeNull();
-    expect(extractRowCount({ affectedRows: 3 })).toBeNull();
-    expect(extractRowCount(2)).toBeNull();
-
-    // Nothing readable
-    expect(extractRowCount(null)).toBeNull();
-    expect(extractRowCount(undefined)).toBeNull();
-    expect(extractRowCount("a string")).toBeNull();
+  it("counts rows only when Postgres says how many", () => {
+    expect(rowCountOf({ rowCount: 5 })).toBe(5);
+    expect(rowCountOf({ rowCount: null })).toBeNull();
+    expect(rowCountOf([{ id: 1 }])).toBeNull();
+    expect(rowCountOf(null)).toBeNull();
   });
 
   it("effectFromMeta distinguishes baselined / read-only / no rows / rows", () => {

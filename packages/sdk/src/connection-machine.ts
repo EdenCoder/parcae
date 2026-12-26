@@ -1,37 +1,22 @@
-/**
- * ConnectionMachine — *Is the wire usable right now?*
- *
- * Pure transport-state. No identity, no subscription bookkeeping.
- * The state mirrors the socket lifecycle and lets consumers
- * (offline banners, retry UI) subscribe to connectivity without
- * caring who's logged in.
- *
- * Disconnect must never trigger auth changes. The session and
- * connection lives are orthogonal: a TCP blip doesn't sign anyone
- * out, and a sign-out doesn't drop the socket.
- */
+/** Whether the wire is usable now. It says nothing about who is signed in. */
 import { log } from "./log";
 
-export type ConnectionStatus =
-  | "idle"
-  | "connecting"
-  | "connected"
-  | "disconnected";
+export type ConnectionStatus = "idle" | "connecting" | "connected" | "disconnected";
 
 export interface ConnectionState {
-  status: ConnectionStatus;
-  /** Last error from socket / hello / resync, if any. */
-  lastError: Error | null;
-  /** Monotonic counter — bumped on every state change. */
-  version: number;
-  /** Wall-clock ms of the most recent `connected` transition. */
-  lastConnectedAt: number | null;
-  /** Wall-clock ms since which the wire has not been connected; null while connected. */
-  downSince: number | null;
+  readonly status: ConnectionStatus;
+  /** Why the last connection failed. */
+  readonly lastError: Error | null;
+  /** Counts the changes. */
+  readonly version: number;
+  /** When it last connected, in clock ms. */
+  readonly lastConnectedAt: number | null;
+  /** Since when it is not connected, in clock ms; null while it is. */
+  readonly downSince: number | null;
 }
 
 export class ConnectionMachine {
-  public state: ConnectionState = {
+  state: ConnectionState = {
     status: "idle",
     lastError: null,
     version: 0,
@@ -39,38 +24,30 @@ export class ConnectionMachine {
     downSince: Date.now(),
   };
 
-  private _listeners = new Set<() => void>();
+  private readonly _listeners = new Set<() => void>();
 
-  subscribe(fn: () => void): () => void {
-    this._listeners.add(fn);
-    return () => {
-      this._listeners.delete(fn);
-    };
-  }
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this._listeners.add(listener);
+    return () => void this._listeners.delete(listener);
+  };
 
   connecting(): void {
-    this._set("connecting", null);
+    this._set("connecting", { downSince: this.state.downSince ?? Date.now() });
   }
 
   connected(): void {
-    this.state.lastConnectedAt = Date.now();
-    this._set("connected", null);
+    this._set("connected", { lastConnectedAt: Date.now(), downSince: null });
   }
 
-  disconnected(err: Error | null = null): void {
-    this._set("disconnected", err);
+  disconnected(lastError: Error | null = null): void {
+    this._set("disconnected", { lastError, downSince: this.state.downSince ?? Date.now() });
   }
 
-  private _set(status: ConnectionStatus, err: Error | null): void {
-    if (this.state.status === status && this.state.lastError === err) return;
-    if (status === "connected") this.state.downSince = null;
-    else this.state.downSince ??= Date.now();
-    this.state.status = status;
-    this.state.lastError = err;
-    this.state.version++;
-    log.debug(
-      `connection: ${status}${err ? ` (${err.message})` : ""}`,
-    );
-    for (const fn of this._listeners) fn();
+  private _set(status: ConnectionStatus, change: Partial<ConnectionState>): void {
+    const { lastError = null } = change;
+    if (this.state.status === status && this.state.lastError === lastError) return;
+    this.state = { ...this.state, ...change, status, lastError, version: this.state.version + 1 };
+    log.debug(`connection: ${status}${lastError ? ` (${lastError.message})` : ""}`);
+    for (const listener of this._listeners) listener();
   }
 }

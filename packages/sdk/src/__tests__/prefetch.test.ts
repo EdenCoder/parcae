@@ -316,8 +316,8 @@ describe("prefetch", () => {
     const releaseOld = useQueryTest.retain(client, key, () => {});
     useQueryTest.fetch(key, oldChain, client);
 
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(client, "u1");
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(client, "u1");
     const freshChain = makeChain({
       results: [{ id: "fresh", title: "new" }],
       queryHash: "fresh",
@@ -347,8 +347,8 @@ describe("prefetch", () => {
     const rejection = expect(pending).rejects.toThrow("Query identity changed");
     await Promise.resolve();
 
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(client, "u1");
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(client, "u1");
 
     await rejection;
     result.resolve([]);
@@ -399,7 +399,7 @@ describe("concurrent useQuery mounts on the same key", () => {
   });
 });
 
-describe("_purgeCacheForUser (session-transition cache eviction)", () => {
+describe("purgeCacheForUser (session-transition cache eviction)", () => {
   beforeEach(() => useQueryTest.resetCache());
   afterEach(() => useQueryTest.resetCache());
 
@@ -428,8 +428,8 @@ describe("_purgeCacheForUser (session-transition cache eviction)", () => {
     expect(useQueryTest.getEntry(clientA, keyA)).toBeDefined();
     expect(useQueryTest.getEntry(clientB, keyB)).toBeDefined();
 
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(clientA, "userA");
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(clientA, "userA");
 
     expect(useQueryTest.getEntry(clientA, keyA)).toBeUndefined();
     expect(useQueryTest.getEntry(clientB, keyB)).toBeDefined();
@@ -446,8 +446,8 @@ describe("_purgeCacheForUser (session-transition cache eviction)", () => {
     await prefetch(client, chain);
     const key = useQueryTest.buildKey("post", "u1", chain.__steps);
 
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(client, null);
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(client, null);
 
     expect(useQueryTest.getEntry(client, key)).toBeDefined();
   });
@@ -466,8 +466,8 @@ describe("_purgeCacheForUser (session-transition cache eviction)", () => {
 
     // Sign-in: anonymous → authenticated pools the old entry instead
     // of disposing it.
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(client, null, "u1");
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(client, null, "u1");
     expect(useQueryTest.getEntry(client, anonKey)).toBeUndefined();
 
     // The first mount under the new identity seeds from the pool:
@@ -497,8 +497,8 @@ describe("_purgeCacheForUser (session-transition cache eviction)", () => {
     const client = makeFakeClient(session) as unknown as ParcaeClient;
     await prefetch(client, chain);
 
-    const { _purgeCacheForUser } = await import("../react/useQuery");
-    _purgeCacheForUser(client, "u1", "u2");
+    const { purgeCacheForUser } = await import("../react/useQuery");
+    purgeCacheForUser(client, "u1", "u2");
 
     const otherKey = useQueryTest.buildKey("post", "u2", chain.__steps);
     const release = useQueryTest.retain(client, otherKey, () => {});

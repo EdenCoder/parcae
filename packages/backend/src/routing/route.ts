@@ -2,7 +2,6 @@
  * @parcae/backend — route()
  *
  * Express-compatible routing API. Middleware support.
- * These are the plain function APIs — Controllers are sugar on top.
  *
  * Use the `ok(res, …)` / `json(res, …)` / `error(res, …)` helpers from
  * `helpers.ts` to write responses — `res.send` / `res.json` (Express)
@@ -328,21 +327,5 @@ export const requireSocketAuth: SocketMiddleware = (ctx, next) => {
   return next();
 };
 
-// ─── Controller class (optional sugar) ───────────────────────────────────────
-
-/**
- * Base Controller class. Optional class-based alternative to route().
- *
- * ```typescript
- * class MediaController extends Controller {
- *   @route.post("/media/upload")
- *   async upload(req, res) { ... }
- * }
- * ```
- *
- * The @route.* decorators internally call the same route.* functions.
- */
-export class Controller {
-  // Controllers are auto-discovered — the class just needs to exist.
-  // Decorators on methods register routes at class load time.
-}
+/** An empty class that does nothing: routes register with `route.*`. */
+export class Controller {}

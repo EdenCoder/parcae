@@ -105,4 +105,9 @@ describe("@parcae/i18n locale negotiation", () => {
     expect(ctx.locale).toBe("fr");
     expect(ctx.i18n.locale).toBe("fr");
   });
+
+  it("reads past a cookie that is not encoded", () => {
+    const headers = { cookie: "locale=%E0%A4%A", "accept-language": "fr" };
+    expect(detectLocale({ headers }, config)).toMatchObject({ locale: "fr", source: "accept-language" });
+  });
 });

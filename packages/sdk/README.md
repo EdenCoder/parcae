@@ -175,9 +175,9 @@ function PostList() {
 
 **Caching:**
 
-- Global query cache keyed by `modelType:authVersion:steps`
-- Reference counting with 60s GC timeout after last subscriber unmounts
-- A periodic drift poll (via `withForceRefresh()`) recovers from missed cross-process events
+- One entry for each user, model and list of steps, shared by every component that asks it
+- An entry stays live for 60 s after its last reader leaves
+- `{ poll: ms }` reads the query again that often; by default never
 
 Pass `null` or `undefined` to skip the query:
 

@@ -35,7 +35,7 @@ class Post extends Model {
 - the auto-CRUD path (`/v1/${pluralize(type)}`)
 - the list-response collection key (`{ posts: [...] }`)
 
-`pluralize` is irregular-aware: `category` → `categories`, `person` → `people`, and a type already ending in `s` is not double-pluralized. Both the backend and the SDK derive these the same way (`client.ts` uses `pluralize(modelClass.type)` for the path and the response key), so there is no client/backend split-brain. `type` is NOT stored as an instance field — read it from the static (`Post.type`) or `(post.constructor as typeof Model).type`. The framework re-injects a `type` key into `sanitize()` / `toJSON()` projections.
+`pluralize` is irregular-aware: `category` → `categories`, `person` → `people`, and a type already ending in `s` is not double-pluralized. Both the backend and the SDK derive these the same way (`client.ts` uses `pluralize(modelClass.type)` for the path and the response key). `type` is NOT stored as an instance field — read it from the static (`Post.type`) or `(post.constructor as typeof Model).type`. The framework re-injects a `type` key into `sanitize()` / `toJSON()` projections.
 
 `readonlyFields` is layered on top of the always-protected system fields `id` / `createdAt` / `updatedAt` / `type`. Server-side code can still write readonly fields directly via `model.x = ...; await model.save()` — the restriction only applies to HTTP-driven entry points.
 
@@ -45,19 +45,7 @@ class Post extends Model {
 - `tmp?: string` — client-side temporary ID for optimistic matching; stored in the JSONB overflow.
 - `__savingCount: number` — in-flight save/patch count (0 = idle). Consumed by `useSaving`.
 - `__isNew: boolean` — plain field, `true` for a fresh `create()`, `false` after `hydrate()` or a successful `save()`. Routes `flush()` → `save()`.
-- `__data` — a computed **getter** (not a stored object), returning a plain snapshot filtered of methods, EventEmitter internals, `_`-prefixed fields, and `$field` ref accessors. Ref fields serialize to their raw id. (There is no Valtio store; `FrontendAdapter.createStore()` is unused.)
-
-### Internal Symbols
-
-Internal state uses Symbols so it never collides with data properties:
-
-- `SYM_ADAPTER` — the `ModelAdapter` for this instance
-- `SYM_PATCHING` — `Set<string>` of full RFC 6902 paths currently in-flight via `patch()`; server-merge and `useQuery` skip echoes for these sub-paths
-- `SYM_SNAPSHOT` (`__serverSnapshot`) — last server-authoritative view of the document; `flush()` diffs against this
-- `SYM_PENDING_DATA` — constructor data staged until subclass field initializers finish; consumed by `_apply()`
-- `SYM_FLUSH_INFLIGHT` / `SYM_FLUSH_TRAILING` — concurrency control for `flush()` coalescing
-- `SYM_SERVER_MERGE` (exported) — method symbol; atomically merges server-authoritative data
-- `SYM_VERSION` (exported) — monotonic counter bumped on every `"change"` emit; the SDK's `revision(row)` signal reads it
+- `__data` — a computed **getter** (not a stored object), returning a plain snapshot filtered of methods, EventEmitter internals, `_`-prefixed fields, and `$field` ref accessors. Ref fields serialize to their raw id.
 
 ## Write Primitives
 
@@ -75,17 +63,17 @@ Upsert the entire current document. No diffing, no dirty-tracking, no debounce �
 
 ### `patch(ops: PatchOp[])`
 
-Apply a batch of RFC 6902 ops to the instance optimistically, then send them. Empty batches are a no-op. Ops are normalized via `dedupOps` (any op whose path lives under another `remove` in the same batch is dropped, plus duplicate identical removes). `patched()` applies them by copying only the containers on each op path, vivifying missing intermediates (an array before a numeric or `-` segment, else an object). Emits `"change"` **synchronously** (optimistic UI), bumps `SYM_VERSION`, records the op paths in `SYM_PATCHING` for the round-trip, then replays the ops onto `__serverSnapshot` so a later `flush()` won't re-emit them.
+Apply a batch of RFC 6902 ops to the instance optimistically, then send them. Empty batches are a no-op. They apply in order, as RFC 6902 says, and a missing parent is made: an array before a number or `-`, else an object. Emits `"change"` **synchronously**, so the UI does not wait for the server.
 
 ### `flush()`
 
 The canonical "persist my edits" call. Diffs `__serverSnapshot` against the current `__data` with `diff()` (an equal reference is skipped without a walk; `Date`s compare by time) and sends the delta through `patch()` (which is what emits `"change"`). Routes to `save()` when `__isNew` (a PATCH to a nonexistent id would 404). No-op on an empty diff. `SYSTEM_DATA_KEYS` (`id`, `type`, `createdAt`, `updatedAt`, `tmp`) are never in the diff.
 
-**Self-serializing:** concurrent `flush()` calls coalesce to at most two round-trips per burst — the first runs on the leading edge; all callers arriving while it is in flight share one "trailing" flush that captures changes made during the window. Streaming call sites can fire `flush()` per delta and `await Promise.all(...)` at the end without rolling their own debounce.
+An instance sends one write at a time. A `flush()` that waits compares when its turn comes, so it holds the edits made meanwhile: fire one for each delta of a stream and await them at the end.
 
 ### Reactivity
 
-`"change"` fires from exactly three sites: `patch()` / `stage()`, `flush()` (via its inner `patch()`), and `SYM_SERVER_MERGE`. A merge keeps each old value the server row equals (`share()`), so an echo of the row's own write changes nothing and emits nothing. **Plain field writes do not emit and do not re-render.** `patch()` / `flush()` emit synchronously; `SYM_SERVER_MERGE` emits via a microtask-batched queue (`scheduleChangeEmit`) so N per-row merges in one server frame coalesce into one commit per instance — critical for large `useQuery` list re-syncs. `flushChangeEmits()` (exported) force-drains the batched queue synchronously (tests, server coordinators).
+`"change"` fires on `stage()`, `patch()`, `flush()` and a merge of the server's row. **Plain field writes do not emit and do not re-render.** A merge keeps each value that the server and the row agree on, so the echo of a row's own write changes nothing and emits nothing. The rows that one server frame changes each emit once, together, in the next microtask.
 
 ## Dot-path Read
 
@@ -130,7 +118,7 @@ await project.patch([
 ]);
 ```
 
-`OpBuilder` methods: `add(path, value)`, `remove(path)`, `replace(path, value)`, `copy(from, path)`, `move(from, path)`, `test(path, value)`. `dedupOps(ops)` is also exported (runs automatically inside `patch()`; exposed for tests / pre-submission inspection).
+`OpBuilder` methods: `add(path, value)`, `remove(path)`, `replace(path, value)`, `copy(from, path)`, `move(from, path)`, `test(path, value)`.
 
 ## Query API
 
@@ -203,11 +191,11 @@ await chain.count()  // Promise<number>
 
 The list result array carries non-enumerable `__queryHash` and `__totalCount` properties attached by the frontend adapter.
 
-> **Gotcha — `clearLimit()` is a client-query opt-out only.** It tells the backend to skip its default-25 injection. Calling it on a server-side `Model.where(...).find()` chain throws `knexQuery.clearLimit is not a function` — it is in `CHAINABLE_METHODS` so it type-checks, but the server dispatches `knexQuery[method](...)` and Knex has no `clearLimit`. Server queries have no default limit anyway; for a safety cap write `.limit(10_000)` explicitly.
+A client query without a limit gets 25 rows. `clearLimit()` asks for as many as the server allows a client. A server query has no default limit, and there `clearLimit()` removes one set before.
 
 ### `expand()` — the N+1 fix
 
-Without `.expand()`, ref columns stay raw id strings. `.expand("file")` inlines the full sanitized linked row; `.expand("file.url", "file.mime")` projects only `{ id, type, ...fields }`. Expanded values are plain partial data, not Model instances. v1 is one-hop only (dot-syntax is reserved for ref + field projection, not nested ref-chaining). Mixing a bare ref with dotted projections of the same ref promotes to whole-row. The raw id always lands in `$file` regardless. Backend validates each spec against `__schema` (unknown/non-ref → 400).
+Without `.expand()`, ref columns stay raw id strings. `.expand("file")` inlines the full sanitized linked row; `.expand("file.url", "file.mime")` projects only `{ id, type, ...fields }`. Expanded values are plain partial data, not Model instances. It goes one ref deep. Mixing a bare ref with dotted projections of the same ref promotes to whole-row. The raw id always lands in `$file` regardless. Backend validates each spec against `__schema` (unknown/non-ref → 400).
 
 ## Reference Fields
 
@@ -225,17 +213,15 @@ Reading a raw ref never performs I/O. Query with `.expand()` when linked data is
 
 ```typescript
 interface ModelAdapter {
-  createStore(data): Record<string, any>;                 // backend builds DB rows; unused on frontend
-  save(model): Promise<void>;                              // full-document upsert (no ChangeSet)
+  save(model, data): Promise<Record<string, any> | void>;       // upserts `data`; returns the row as stored
   remove(model): Promise<void>;
   findById<T>(modelClass, id): Promise<T | null>;
   query<T>(modelClass): QueryChain<T>;
-  queryFromClient?<T>(modelClass, scope, rawSteps): QueryChain<T>; // backend only; scope-first replay
-  patch(model, ops: PatchOp[]): Promise<void>;            // PATCH with RFC 6902 ops
+  patch(model, ops: PatchOp[], data): Promise<Record<string, any> | void>; // all the ops or none
 }
 ```
 
-There is no `ChangeSet` and no three-way HTTP-method priority. `Model.use(adapter)` binds the default adapter once and rejects attempts to replace it. `Model.bind(adapter)` returns a constructor proxy whose static operations use that adapter without mutating the source class, so multiple clients and server/client contexts stay independent. The SDK exposes this as `client.bind(ModelClass)`.
+`Model.use(adapter)` binds the default adapter once and rejects attempts to replace it. `Model.bind(adapter)` returns a constructor proxy whose static operations use that adapter without mutating the source class, so multiple clients and server/client contexts stay independent. The SDK exposes this as `client.bind(ModelClass)`.
 
 ## FrontendAdapter
 
@@ -244,17 +230,15 @@ Source: `packages/model/src/adapters/client.ts`. Save is **2-way**:
 - `save()` — `POST {full body}` when `__isNew` (adopting a server-echoed `id`), otherwise `PUT /path/:id {full body}`.
 - `patch()` / `flush()` — `PATCH /path/:id { ops }` via the separate `patch()` adapter method.
 
-`findById()` issues `GET /path/:id`. `query().find()` sends `{ __query: steps }` to `GET /path` and reads the list from `result[pluralize(type)]` (falling back to `result[type+"s"]` then `result.items`). `count()` sends `{ __query: steps, __count: true }`. Paths come from `modelClass.path ?? /v1/${pluralize(modelClass.type)}` with the `/v{n}` version prefix stripped (the transport re-adds it). Function args to where-callbacks are serialized as `{ __nested: steps }` recorders.
-
-`createStore()` returns a shallow copy and is never called by the Model — frontend reactivity is purely EventEmitter (`model.on("change", ...)`), not Valtio.
+`findById()` issues `GET /path/:id`. `query().find()` sends `{ __query: steps }` to `GET /path` and reads the list from `result[pluralize(type)]` (an answer without that list throws). `count()` sends `{ __query: steps, __count: true }`. Paths come from `modelClass.path ?? /v1/${pluralize(modelClass.type)}` with the `/v{n}` version prefix stripped (the transport re-adds it). Function args to where-callbacks are serialized as `{ __nested: steps }` recorders.
 
 ## Query Chains Are Lazy
 
-Static query methods build a `lazyQuery()` chain that records `{ method, args }` steps without an adapter. The adapter resolves only when a terminal (`find` / `first` / `count`) runs (`Model.hasAdapter()` ? `getAdapter()` : `await waitForAdapter()`), so queries can be constructed in React component bodies before `ParcaeProvider` mounts. The frontend adapter serializes the same steps as `QueryStep[]` and ships them to the server; the backend replays them against a scoped Knex builder.
+Static query methods build a `lazyQuery()` chain that records `{ method, args }` steps without an adapter. The adapter resolves only when a terminal (`find` / `first` / `count`) runs, so queries can be constructed in React component bodies before `ParcaeProvider` mounts. The frontend adapter serializes the same steps as `QueryStep[]` and ships them to the server; the backend replays them against a scoped Knex builder.
 
 ## Schema Resolution
 
-`__schema` is resolved at startup from TypeScript source types by a ts-morph-based resolver (`backend/src/schema/resolver.ts`; the schema layer is nicknamed "RTTIST" in `adapters/types.ts` comments). No decorators, no codegen at the model level.
+`__schema` is resolved at startup from TypeScript source types by a ts-morph-based resolver (`backend/src/schema/resolver.ts`). No decorators, no codegen at the model level.
 
 ### Type Mapping (`PrimitiveColumnType`)
 

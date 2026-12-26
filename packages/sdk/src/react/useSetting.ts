@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { log } from "../log";
 import { useParcae } from "./context";
 import { useSession } from "./useSession";
 
+/** One value that the signed-in user keeps on the server, by `key`. */
 export function useSetting<T = string>(
   key: string,
   defaultValue: T,
@@ -22,10 +24,7 @@ export function useSetting<T = string>(
     setValue(defaultValueRef.current);
     setIsLoading(status === "pending" || status === "authenticated");
 
-    if (status === "pending") return;
-    if (status !== "authenticated") {
-      return;
-    }
+    if (status !== "authenticated") return;
 
     client
       .get(`/settings/${encodeURIComponent(key)}`)
@@ -37,7 +36,7 @@ export function useSetting<T = string>(
           setValue(result.value);
         }
       })
-      .catch(() => {})
+      .catch((error: Error) => log.warn(`useSetting: "${key}" did not load:`, error.message))
       .finally(() => {
         if (requestGeneration.current === generation) setIsLoading(false);
       });
@@ -50,6 +49,9 @@ export function useSetting<T = string>(
 
   const update = useCallback(
     async (newValue: T) => {
+      // The value still on its way is older than this one.
+      requestGeneration.current++;
+      setIsLoading(false);
       setValue(newValue);
       await client.put(`/settings/${encodeURIComponent(key)}`, {
         value: newValue,

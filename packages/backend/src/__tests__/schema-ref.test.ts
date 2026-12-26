@@ -1,8 +1,9 @@
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
-import { Model, type Ref } from "@parcae/model";
+import { Model, type Ref, type Text } from "@parcae/model";
 
+import { attachSchemas } from "../schema/generate";
 import { SchemaResolver } from "../schema/resolver";
 
 class RefUser extends Model {
@@ -34,6 +35,19 @@ class RefPost extends Model {
 class JsonPost extends Model {
   static override type = "json-post" as const;
   payload: { id: string; name?: string } | string | { value: string } = { value: "" };
+}
+
+type Slug = string & { readonly __slug: true };
+
+class PlainPost extends Model {
+  static override type = "plain-post" as const;
+  startsAt: Date | null = null;
+  days: Date[] = [];
+  range: { startDate: string } = { startDate: "" };
+  part: { kind: "Text" } = { kind: "Text" };
+  body: Text | null = null;
+  slug!: Slug;
+  mood: "calm" | (string & {}) = "calm";
 }
 
 class LegacyPost extends Model {
@@ -84,7 +98,7 @@ describe("SchemaResolver", () => {
       [RefUser, RefDateRecord, RefPost, JsonPost, StructuralRefPost],
       [fileURLToPath(import.meta.url)],
     );
-    resolver.resolveRefTargets(schemas, [
+    attachSchemas(Object.fromEntries(schemas), [
       RefUser,
       RefDateRecord,
       RefPost,
@@ -122,5 +136,20 @@ describe("SchemaResolver", () => {
         [fileURLToPath(import.meta.url)],
       ),
     ).toThrow('must be one concrete Model subclass');
+  });
+
+  it("reads a type by what it is, not by the words in it", () => {
+    const schema = new SchemaResolver()
+      .resolveFromFiles([PlainPost], [fileURLToPath(import.meta.url)])
+      .get("plain-post");
+    expect(schema).toEqual({
+      startsAt: "datetime",
+      days: "json",
+      range: "json",
+      part: "json",
+      body: "text",
+      slug: "string",
+      mood: "string",
+    });
   });
 });

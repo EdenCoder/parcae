@@ -501,7 +501,7 @@ describe("auto-CRUD readonlyFields", () => {
 
       const route = findRoute("PATCH", "/v1/posts/:id");
       const res = makeRes();
-      await route!.handler!(
+      const patching = route!.handler!(
         {
           params: { id: "p1" },
           body: {
@@ -517,8 +517,10 @@ describe("auto-CRUD readonlyFields", () => {
         res as any,
       );
 
-      expect(res.captured.status).toBe(400);
-      expect(res.captured.body.error).toContain(`unsupported op \"${operation}\"`);
+      await expect(patching).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining(`unsupported op "${operation}"`),
+      });
       expect(captured.lockStates).toHaveLength(0);
       expect(captured.patches).toHaveLength(0);
     },

@@ -1,17 +1,9 @@
-/**
- * FrontendAdapter — Transport for Parcae Model.
- *
- * Transport-agnostic. Works with any implementation of the Transport interface:
- * - SocketTransport (Socket.IO — bidirectional, realtime)
- * - SSETransport (Server-Sent Events — read-heavy, simpler)
- * - GRPCTransport (gRPC — service-to-service)
- * - Or any custom transport
- */
+/** Models over a transport: each read and write is one request to the backend's auto-CRUD routes. */
 
 import pluralize from "pluralize";
 import {
   CHAINABLE_METHODS,
-  extractExpandFields,
+  serializeQueryArgs,
   type ModelAdapter,
   type ModelConstructor,
   type PatchOp,
@@ -45,65 +37,24 @@ export interface WireRequest {
   body   : Record<string, unknown>;
 }
 
-/**
- * Abstract transport layer. Decouples the Model system from the wire protocol.
- *
- * Implementations:
- * - SocketTransport: Socket.IO (bidirectional, realtime subscriptions)
- * - SSETransport: HTTP + Server-Sent Events (read-heavy, simpler infra)
- * - GRPCTransport: gRPC (service-to-service, protobuf)
- */
+/** What carries the requests, such as the SDK's `SocketTransport`. */
 export interface Transport {
-  // ── Request/Response (RPC-style) ────────────────────────────────────
   get(path: string, data?: any, options?: RequestOptions): Promise<any>;
   post(path: string, data?: any, options?: RequestOptions): Promise<any>;
   put(path: string, data?: any, options?: RequestOptions): Promise<any>;
   patch(path: string, data?: any, options?: RequestOptions): Promise<any>;
   delete(path: string, data?: any, options?: RequestOptions): Promise<any>;
 
-  // ── Subscriptions (realtime) ────────────────────────────────────────
-  /**
-   * Subscribe to a named event stream.
-   * Returns a dispose function to unsubscribe.
-   *
-   * Socket.IO: socket.on(event, handler)
-   * SSE: new EventSource(url) per channel
-   * gRPC: server streaming RPC
-   */
+  /** Hear an event of the server. Returns the unsubscribe function. */
   subscribe?(event: string, handler: (...args: any[]) => void): () => void;
-
-  /**
-   * Unsubscribe from a named event stream.
-   * Alternative to calling the dispose function returned by subscribe().
-   */
   unsubscribe?(event: string, handler?: (...args: any[]) => void): void;
-
-  // ── Control messages ────────────────────────────────────────────────
-  /**
-   * Send a control message to the server (fire-and-forget).
-   *
-   * Socket.IO: socket.emit(event, ...args)
-   * SSE: POST /v1/__control { event, args }
-   * gRPC: unary RPC
-   */
+  /** Send an event, with no answer. */
   send?(event: string, ...args: any[]): void;
 
-  // ── Connection state ────────────────────────────────────────────────
-  /** Whether the transport is currently connected. */
   readonly isConnected?: boolean;
-  /** Whether the transport is currently loading/connecting. */
-  readonly isLoading?: boolean;
-
-  /**
-   * Listen for connection state changes.
-   * Events: "connected", "disconnected", "reconnecting", "error"
-   */
   on?(event: string, handler: (...args: any[]) => void): void;
   off?(event: string, handler?: (...args: any[]) => void): void;
-
-  /** Disconnect the transport. */
   disconnect?(): void;
-  /** Reconnect the transport. */
   reconnect?(): Promise<void>;
 }
 
@@ -120,12 +71,19 @@ export function isNotFoundError(error: unknown): boolean {
   return transportError.status === 404 || transportError.code === "NOT_FOUND";
 }
 
-/**
- * Strip version prefix from a path if it starts with /v{number}.
- * The transport prepends the version automatically.
- */
-function stripVersion(path: string): string {
-  return path.replace(/^\/v\d+/, "");
+/** The row that a write answers with; the model keeps the server's word over its own. */
+function rowOf(answer: any): Record<string, any> {
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
+    throw new Error("Model write returned no authoritative row");
+  }
+  return answer;
+}
+
+/** A number that a count or a sum answers with. */
+function totalOf(answer: any): number {
+  const total = Number(answer?.total ?? NaN);
+  if (!Number.isFinite(total)) throw new Error("Model query returned no total");
+  return total;
 }
 
 // ─── FrontendAdapter ─────────────────────────────────────────────────────────
@@ -140,41 +98,22 @@ export class FrontendAdapter implements ModelAdapter {
     this.subscribes = options.subscribe ?? true;
   }
 
-  private p(modelPath: string): string {
-    return stripVersion(modelPath);
+  // ── writes ───────────────────────────────────────────────────────────
+
+  /** Sends the whole row: a new one as POST, any other as PUT. `patch` sends single fields. */
+  async save(model: any, data: Record<string, any>): Promise<Record<string, any>> {
+    return rowOf(await this.send(this.request(model, "save", data)));
   }
 
-  // ── save ─────────────────────────────────────────────────────────────
-
-  /**
-   * Upsert the entire current state of the model.
-   *
-   *  - `__isNew` → POST {full body}.
-   *  - otherwise → PUT {full body}. Targeted field updates use `patch`
-   *    / `flush` instead; `save` is intentionally "replace the whole
-   *    document".
-   *
-   * Both routes return the authoritative row at the transport result root.
-   * Model owns the single authoritative merge.
-   */
-  async save(
-    model: any,
-    data: Record<string, any>,
-  ): Promise<Record<string, any>> {
-    const response = await this.send(this.request(model, "save", data));
-    if (!response || typeof response !== "object" || Array.isArray(response)) {
-      throw new Error("Model write returned no authoritative row");
-    }
-    return response;
+  async patch(model: any, ops: PatchOp[]): Promise<Record<string, any>> {
+    return rowOf(await this.send(this.request(model, "patch", ops)));
   }
-
-  // ── remove ───────────────────────────────────────────────────────────
 
   async remove(model: any): Promise<void> {
     await this.send(this.request(model, "remove"));
   }
 
-  // ── findById ─────────────────────────────────────────────────────────
+  // ── reads ────────────────────────────────────────────────────────────
 
   async findById<T extends Model>(
     modelClass: ModelConstructor<T>,
@@ -190,8 +129,6 @@ export class FrontendAdapter implements ModelAdapter {
       throw error;
     }
   }
-
-  // ── query ────────────────────────────────────────────────────────────
 
   query<T extends Model>(modelClass: ModelConstructor<T>): QueryChain<WithRefs<T>> {
     return this._buildQuery(modelClass, []);
@@ -210,7 +147,7 @@ export class FrontendAdapter implements ModelAdapter {
           modelClass,
           [
             ...steps,
-            { method, args: this._serializeArgs(args) },
+            { method, args: serializeQueryArgs(args) },
           ],
           options,
         );
@@ -220,39 +157,20 @@ export class FrontendAdapter implements ModelAdapter {
     chain.find = async (): Promise<WithRefs<T>[]> => {
       const path = this.resolvePath(modelClass);
       const requestData: Record<string, any> = { __query: steps };
-      // `__forceRefresh: true` tells the backend's LIST handler to
-      // re-execute the cached subscription query against the DB and
-      // emit any drift to every subscriber. Used by `useQuery`'s
-      // periodic drift poll to recover from missed events.
       if (options.forceRefresh) requestData.__forceRefresh = true;
-      // `__subscribe: false` tells the backend's LIST handler to skip
-      // `QuerySubscriptionManager.subscribe` and omit `__queryHash`
-      // from the response. The frontend `useQuery` hook uses this to
-      // honour `{ subscribe: false }` — static queries that never
-      // need realtime push. Default (absent) means subscribed, unless
-      // the adapter was made not to subscribe.
       if ((options.subscribe ?? this.subscribes) === false) requestData.__subscribe = false;
       const result = await this.transport.get(path, requestData);
-      // Read the list envelope under the pluralized collection key
-      // (matching the backend route). The `${type}s` key is kept as a
-      // fallback so a newer SDK still reads an older backend that emits
-      // the naive key; `items` is the final generic fallback.
-      const items =
-        result?.[pluralize(modelClass.type)] ??
-        result?.[modelClass.type + "s"] ??
-        result?.items ??
-        [];
+      const items = result?.[pluralize(modelClass.type)];
+      if (!Array.isArray(items)) throw new Error(`GET ${path} returned no ${pluralize(modelClass.type)}`);
       const models = items.map((row: any) =>
         (modelClass as any).hydrate(this, row),
       );
-      // Attach query subscription hash if backend provided one
       if (result?.__queryHash) {
         Object.defineProperty(models, "__queryHash", {
           value: result.__queryHash,
           enumerable: false,
         });
       }
-      // Attach total count for pagination
       if (typeof result?.totalCount === "number") {
         Object.defineProperty(models, "__totalCount", {
           value: result.totalCount,
@@ -273,7 +191,7 @@ export class FrontendAdapter implements ModelAdapter {
         __query: steps,
         __count: true,
       });
-      return result?.total ?? 0;
+      return totalOf(result);
     };
 
     chain.sum = async (column: string): Promise<number> => {
@@ -282,8 +200,7 @@ export class FrontendAdapter implements ModelAdapter {
         __query: steps,
         __sum: column,
       });
-      const total = Number(result?.total ?? 0);
-      return Number.isFinite(total) ? total : 0;
+      return totalOf(result);
     };
 
     chain.update = async (): Promise<number> => {
@@ -294,15 +211,6 @@ export class FrontendAdapter implements ModelAdapter {
       );
     };
 
-    /**
-     * Returns a sibling chain that, on `.find()`, sets the
-     * `__forceRefresh: true` request flag. The backend's LIST handler
-     * re-executes the cached subscription query against the DB and
-     * emits any drift to every subscriber on the same hash. Used by
-     * `useQuery`'s periodic drift poll — not part of the public
-     * fluent API, kept on the chain so consumers can probe it via
-     * `useQuery`'s `poll` option.
-     */
     chain.withForceRefresh = (): QueryChain<WithRefs<T>> => {
       return this._buildQuery(modelClass, steps, {
         ...options,
@@ -310,15 +218,6 @@ export class FrontendAdapter implements ModelAdapter {
       });
     };
 
-    /**
-     * Returns a sibling chain that, on `.find()`, sets the
-     * `__subscribe: false` request flag. The backend's LIST handler
-     * skips `QuerySubscriptionManager.subscribe` and omits the
-     * `__queryHash` from the response, so the frontend never attaches
-     * a `query:${hash}` socket listener. Used by `useQuery({
-     * subscribe: false })` and `prefetch(..., { subscribe: false })`
-     * for static queries.
-     */
     chain.withSubscribe = (subscribe: boolean): QueryChain<WithRefs<T>> => {
       return this._buildQuery(modelClass, steps, {
         ...options,
@@ -330,56 +229,9 @@ export class FrontendAdapter implements ModelAdapter {
     chain.__modelType = modelClass.type;
     chain.__modelClass = modelClass;
     chain.__adapter = this;
-    chain.__forceRefresh = options.forceRefresh === true;
+
     if (options.subscribe !== undefined) chain.__subscribe = options.subscribe;
-    // `.expand(...)` projections, recovered from the recorded steps.
-    // The frontend doesn't act on them — the backend route handler
-    // re-derives the same list from `__query` — but consumers / tests
-    // benefit from being able to read the projection without walking
-    // the step array.
-    chain.__expand = extractExpandFields(steps);
-
     return chain as QueryChain<WithRefs<T>>;
-  }
-
-  private _serializeArgs(args: any[]): any[] {
-    return args.map((arg) => {
-      if (typeof arg === "function") {
-        // Capture nested builder calls: .where((b) => b.where(...).orWhere(...))
-        const nestedSteps: QueryStep[] = [];
-        const recorder: any = new Proxy(
-          {},
-          {
-            get: (_target, method: string) => {
-              return (...innerArgs: any[]) => {
-                nestedSteps.push({
-                  method,
-                  args: this._serializeArgs(innerArgs),
-                });
-                return recorder;
-              };
-            },
-          },
-        );
-        arg(recorder);
-        return { __nested: nestedSteps };
-      }
-      return arg;
-    });
-  }
-
-  // ── patch ────────────────────────────────────────────────────────────
-
-  async patch(
-    model: any,
-    ops: PatchOp[],
-    _data: Record<string, any>,
-  ): Promise<Record<string, any>> {
-    const response = await this.send(this.request(model, "patch", ops));
-    if (!response || typeof response !== "object" || Array.isArray(response)) {
-      throw new Error("Model patch returned no authoritative row");
-    }
-    return response;
   }
 
   // ── the wire ─────────────────────────────────────────────────────────
@@ -406,11 +258,8 @@ export class FrontendAdapter implements ModelAdapter {
   // ── helpers ──────────────────────────────────────────────────────────
 
   /** The model's collection path, without the version: `/projects`. */
-  private resolvePath(modelClass: ModelConstructor): string {
-    if (!modelClass.path && !modelClass.type) {
-      throw new Error("Model has no path or type");
-    }
-    const fullPath = modelClass.path ?? `/v1/${pluralize(modelClass.type)}`;
-    return this.p(fullPath);
+  private resolvePath({ path, type }: ModelConstructor): string {
+    if (!path && !type) throw new Error("Model has no path or type");
+    return path?.replace(/^\/v\d+/, "") ?? `/${pluralize(type)}`;
   }
 }

@@ -1,25 +1,8 @@
 /**
- * SocketTransport — Socket.IO with separated session/connection state.
- *
- * The transport owns three orthogonal concerns:
- *   - the underlying socket (Socket.IO)
- *   - the ConnectionMachine (is the wire usable?)
- *   - the SessionMachine (who is the user?)
- *
- * Wire protocol:
- *   client → server:  "hello" + { token } → ack({ userId })
- *   client → server:  "call" (RPC, unchanged)
- *   client → server:  "resync" + { queries: [...] } → ack(results)
- *   server → client:  "query:<hash>" ops streams (unchanged)
- *
- * Lifecycle invariants:
- *   - socket connect runs `hello` exactly once per connection
- *   - disconnect does NOT touch session state
- *   - reconnect emits a single `resync` event after `hello` resolves
- *   - session changes propagate through SessionMachine.resolve only
- *   - a call waits for the line until it goes out; once out, a dropped
- *     GET or keyed write goes again after the next `hello`, and any other
- *     call goes out once
+ * One Socket.IO connection. Each connect says `hello` with the token, and the server's answer tells
+ * who the session is; a disconnect does not change that. After it, `resync-required` asks the
+ * readers to restore their live queries. A call waits for the line until it goes out; once out, a
+ * GET or a write with an idempotency key goes again when the wire drops, and any other goes once.
  */
 
 import SocketIO from "socket.io-client";
@@ -35,11 +18,7 @@ import { log } from "../log";
 
 const WATCHDOG_STALE_MS = 8_000;
 const WATCHDOG_BACKOFF_CAP_MS = 60_000;
-/**
- * Ceiling on how long a call with no declared budget may sit unanswered
- * while other traffic flows. Past this the socket is rebuilt whatever
- * the rest of the wire is doing — see `_rpcStalled`.
- */
+/** A call this old is lost, whatever else the wire answers. */
 const RPC_STARVATION_MS = 30_000;
 const KICK_FLOOR_MS = 2_000;
 
@@ -57,46 +36,19 @@ export interface SocketTransportConfig {
   url: string;
   version?: string;
   path?: string;
-  /**
-   * Async token resolver. Called once before the initial connect and
-   * once on every reconnect (handing back the latest token from the
-   * auth adapter). Return `null` for anonymous sessions.
-   */
+  /** The current token, read before every `hello`; null for nobody. */
   getToken: () => Promise<string | null>;
-  /**
-   * socket.io transports list. Defaults to `["websocket"]` — the
-   * fast path used by web, Node, and any runtime with a WebSocket
-   * global. Pass `["polling"]` (or `["polling", "websocket"]`) for
-   * runtimes that don't expose `WebSocket` natively (e.g. Lynx
-   * PrimJS in a custom native shell without LynxWebSocketModule).
-   */
+  /** Default `["websocket"]`; `["polling"]` where there is no WebSocket. */
   transports?: ("websocket" | "polling")[];
-  /**
-   * Extra headers attached to the socket handshake (the WebSocket
-   * upgrade / polling requests). Applied in Node and React Native;
-   * browsers cannot set custom WebSocket headers and silently
-   * ignore these. The server sees them on
-   * `socket.handshake.headers`, and the backend's socket RPC bridge
-   * spreads handshake headers onto every synthetic request, so a
-   * header set here reaches middleware like any per-request header.
-   */
+  /** Headers of the handshake, which the backend gives to every request of this socket. A browser sends none. */
   extraHeaders?: Record<string, string>;
-  /** Maximum time to wait for a hello acknowledgement. */
+  /** How long a `hello` may take, in ms. */
   handshakeTimeout?: number;
-  /**
-   * Dial the socket at construction (socket.io's default). Pass
-   * `false` for connection-less transports — e.g. a client created
-   * for SSR, where the tree renders once against a forever-`pending`
-   * session and no wire traffic must leave the render server. The
-   * connection machine stays `"idle"`; `reconnect()` dials on demand.
-   */
+  /** `false` dials only on `reconnect()`, for a server render whose session stays `pending`. Default `true`. */
   autoConnect?: boolean;
   /**
-   * Watchdog stale threshold in ms. While the consumer reports the app
-   * active, a transport that stays unready (socket not connected,
-   * connected with hello unacked, or in-flight RPCs starved of any
-   * response) this long is torn down and rebuilt with exponential
-   * backoff. `0` disables the watchdog. Default 8000.
+   * While the app is active, a connection that is down, waits for its `hello` or answers no call
+   * for this long is built again, with a growing pause. 0 never does. Default 8000 ms.
    */
   watchdogStaleMs?: number;
 }
@@ -125,15 +77,7 @@ export interface ResyncEntry {
   key: string;
   modelType: string;
   steps: unknown[];
-  /** Last-known queryHash, so the server can skip resending unchanged subscriptions. */
-  queryHash?: string | null;
-  /**
-   * `false` when the matching `useQuery` was mounted with
-   * `{ subscribe: false }`. The server's resync handler takes the
-   * static path for these entries — fresh fetch, no subscription
-   * registered, `hash: null` in the result. Absence ⇒ subscribed
-   * (legacy behaviour), so older backends remain compatible.
-   */
+  /** `false` reads the rows once and registers no live query. */
   subscribe?: boolean;
   /** The rows this client holds, by id, at their `rowVersion`. */
   have?: Record<string, string>;
@@ -142,26 +86,25 @@ export interface ResyncEntry {
 /** Wire shape for a single resolved entry coming back from the server. */
 export interface ResyncResult {
   key: string;
-  /**
-   * `null` for static (`subscribe: false`) entries — no subscription
-   * was registered server-side, so there's no hash to attach a
-   * `query:${hash}` listener to. The SDK uses this to short-circuit
-   * the subscribe block in `_onResyncRequired`.
-   */
+  /** The live query's name; null when the entry has none. */
   hash: string | null;
   items: any[];
   totalCount: number;
   /** Every id in the result, in order, when the entry said what it holds; `items` are then the rest. */
   ids?: string[];
+  /** Why the server refuses the entry; it then has no rows. */
+  error?: string;
 }
 
 interface PendingWaiter {
   cleanup: () => void;
   reject: (error: Error) => void;
-  /** Dispatch time for RPC-shaped waiters (resync); absent for
-   * connection/termination waits, which the watchdog must not count. */
+  /** When a resync went out. The watchdog does not count the other waits. */
   sentAt?: number;
 }
+
+/** The reason in an answer that refuses. */
+const refusalOf = (response: any): string | undefined => response?.error || response?.message || undefined;
 
 export class SocketTransport extends EventEmitter implements Transport {
   public session = new SessionMachine();
@@ -178,7 +121,7 @@ export class SocketTransport extends EventEmitter implements Transport {
       timer: ReturnType<typeof setTimeout>;
       reject: (error: Error) => void;
       sentAt: number;
-      /** Caller declared its own timeout; the stall clock skips it. */
+      /** It set its own timeout, so the watchdog leaves it alone. */
       watchdogExempt?: boolean;
     }
   >();
@@ -198,11 +141,8 @@ export class SocketTransport extends EventEmitter implements Transport {
   /** The token the server validated at the last resolved hello. */
   private confirmedHelloToken: string | null = null;
   /**
-   * Raw-event delivery gate. False from the moment a session boundary
-   * starts (new hello, termination, disconnect) until the server
-   * confirms the next session, so a frame already in flight when the
-   * identity changes is dropped instead of delivered to handlers that
-   * belong to the prior session.
+   * False from the start of a session change until the server confirms the next one. A frame that
+   * comes between belongs to the last person, and nobody hears it.
    */
   private sessionReadyForEvents = false;
   private watchdogStaleMs: number;
@@ -282,11 +222,8 @@ export class SocketTransport extends EventEmitter implements Transport {
 
   // ── Watchdog ─────────────────────────────────────────────────────
   //
-  // The OS can suppress the device's network stack so the socket.io
-  // engine wedges silently: no connect, no connect_error, no timers
-  // firing, forever. Recovery is a full engine rebuild under the same
-  // Socket: disconnect() destroys the wedged manager/engine state and
-  // connect() builds a fresh engine while every listener stays attached.
+  // A phone can stop the network under the socket without a word: no error, no timer, for ever. A
+  // disconnect and a connect build a new engine under the same socket, and its listeners stay.
 
   private _oldestPendingAt(): number | null {
     let oldest: number | null = null;
@@ -301,23 +238,12 @@ export class SocketTransport extends EventEmitter implements Transport {
     return oldest;
   }
 
-  // A half-dead path can pass small frames (hello ack, pings) while
-  // dropping RPC response frames, so "connected + hello acked" is not
-  // proof of health. Stalled = the oldest in-flight RPC has waited a
-  // full stale window with no response of any kind arriving after it
-  // was dispatched. A response landing after dispatch proves the wire,
-  // so a merely slow server never trips this.
-  //
-  // That proof expires. `lastRpcResponseAt` is one clock for the whole
-  // socket, so a single answered call sits permanently ahead of a
-  // starved call's dispatch time and masks it — and a screen mounting
-  // a dozen queries at once always has something to answer. Past
-  // RPC_STARVATION_MS the wire being alive stops being an excuse: a
-  // call with no declared budget that the server has not answered in
-  // half a minute is a dropped response, not a slow one, and only a
-  // rebuild recovers it. Calls that declared their own timeout are
-  // excluded from `_oldestPendingAt`, so a long-budget RPC never
-  // reaches this.
+  /**
+   * A path that is half dead passes pings and drops answers. The oldest call then waits a full
+   * window with no answer to anything after it. A server that answers other calls is only slow, but
+   * not for ever: past `RPC_STARVATION_MS` the answer is lost. A call that set its own timeout knows
+   * how long it takes, and does not count.
+   */
   private _rpcStalled(): boolean {
     const oldest = this._oldestPendingAt();
     if (oldest === null) return false;
@@ -371,15 +297,9 @@ export class SocketTransport extends EventEmitter implements Transport {
     if (this._watchdogHealthy()) {
       this.watchdogUnhealthySince = null;
       this.watchdogRecoveries = 0;
-      // Healthy with RPCs in flight: arm a check for the moment the
-      // oldest pending call would cross the stale window, so a stall
-      // that develops after this scheduling point is still noticed.
+      // Look again when the oldest call would count as stalled, and then as lost.
       const oldest = this._oldestPendingAt();
       if (oldest !== null) {
-        // Two boundaries matter for a pending call: the stale window,
-        // and the starvation floor that outlives any masking response.
-        // Arming at the one already passed would spin the tick at its
-        // 50ms minimum for the whole gap between them.
         const next =
           Date.now() - oldest < this.watchdogStaleMs
             ? this.watchdogStaleMs
@@ -393,9 +313,7 @@ export class SocketTransport extends EventEmitter implements Transport {
       return;
     }
     if (this.watchdogUnhealthySince === null) {
-      // For an RPC stall the transport has effectively been unhealthy
-      // since the starved call went out, not since the stall was
-      // noticed; anchoring backoff there recovers on the first tick.
+      // A stalled call was in trouble from the start, not from when it was noticed.
       const oldest = this._oldestPendingAt();
       this.watchdogUnhealthySince =
         this._rpcStalled() && oldest !== null ? oldest : Date.now();
@@ -459,11 +377,7 @@ export class SocketTransport extends EventEmitter implements Transport {
     this._scheduleWatchdog();
   }
 
-  /**
-   * Consumer's "conditions changed, try now" signal (app foregrounded,
-   * network came back). Resets the backoff and, when the transport has
-   * been unhealthy past a short floor, recovers immediately.
-   */
+  /** The app is back, or the network is: try again now, not at the end of the pause. */
   kick(): void {
     this.watchdogRecoveries = 0;
     if (
@@ -564,11 +478,7 @@ export class SocketTransport extends EventEmitter implements Transport {
           if (!response || response.success === false) {
             this._rejectHandshake(
               generation,
-              new Error(
-                response?.error ||
-                  response?.message ||
-                  "Missing hello acknowledgement",
-              ),
+              new Error(refusalOf(response) ?? "Missing hello acknowledgement"),
             );
             return;
           }
@@ -667,42 +577,32 @@ export class SocketTransport extends EventEmitter implements Transport {
     }
   }
 
-  /**
-   * Resync RPC. Used by `useQuery` after every reconnect to
-   * re-establish server-side query subscriptions in a single round
-   * trip. Returns the freshly-evaluated results for every entry.
-   */
+  /** Send `event` and wait for its answer; the wait ends with the session or the wire. */
+  private _ask(event: string, payload: object, name: string, timeoutMs: number, sentAt?: number): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        release();
+        reject(new Error(`${name} timeout`));
+      }, timeoutMs);
+      const release = this._trackWaiter(reject, () => clearTimeout(timeout), sentAt);
+      this.socket.emit(event, payload, (response: any) => {
+        this._noteRpcResponse();
+        release();
+        if (response && response.success !== false) resolve(response);
+        else reject(new Error(refusalOf(response) ?? `${name} failed`));
+      });
+    });
+  }
+
+  /** The current rows of every entry, in one round trip; the subscribed ones are live again. */
   async resync(entries: ResyncEntry[]): Promise<ResyncResult[]> {
     if (entries.length === 0) return [];
     await this.helloReady;
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let release = () => {};
-      const fail = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        release();
-        reject(error);
-      };
-      const timeout = setTimeout(() => {
-        fail(new Error("resync timeout"));
-      }, REQUEST_TIMEOUT_MS);
-      release = this._trackWaiter(fail, () => clearTimeout(timeout), Date.now());
-      this._scheduleWatchdog();
-      this.socket.emit("resync", { queries: entries }, (response: any) => {
-        this._noteRpcResponse();
-        if (settled) return;
-        settled = true;
-        release();
-        if (response?.success === false) {
-          reject(new Error(response?.error || "resync failed"));
-          return;
-        }
-        const results: ResyncResult[] = response?.results ?? [];
-        for (const result of results) this._trackQuery(result.hash);
-        resolve(results);
-      });
-    });
+    const answer = this._ask("resync", { queries: entries }, "resync", REQUEST_TIMEOUT_MS, Date.now());
+    this._scheduleWatchdog();
+    const results: ResyncResult[] = (await answer).results ?? [];
+    for (const result of results) this._trackQuery(result.hash);
+    return results;
   }
 
   // ── Public API ───────────────────────────────────────────────────
@@ -738,36 +638,7 @@ export class SocketTransport extends EventEmitter implements Transport {
     this._advanceGeneration(new Error(SESSION_BOUNDARY_ERRORS.terminated));
     this._scheduleWatchdog();
     if (this.socket.connected) {
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        let release = () => {};
-        const fail = (error: Error) => {
-          if (settled) return;
-          settled = true;
-          release();
-          reject(error);
-        };
-        const timeout = setTimeout(() => {
-          fail(new Error("Session termination timeout"));
-        }, this.handshakeTimeout);
-        release = this._trackWaiter(fail, () => clearTimeout(timeout));
-        this.socket.emit("hello", { token: null }, (response: any) => {
-          if (settled) return;
-          settled = true;
-          release();
-          if (!response || response.success === false) {
-            reject(
-              new Error(
-                response?.error ||
-                  response?.message ||
-                  "Missing session termination acknowledgement",
-              ),
-            );
-            return;
-          }
-          resolve();
-        });
-      });
+      await this._ask("hello", { token: null }, "Session termination", this.handshakeTimeout);
     }
   }
 
@@ -785,30 +656,18 @@ export class SocketTransport extends EventEmitter implements Transport {
   private _waitForConnection(): Promise<void> {
     if (this.socket.connected) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      let settled = false;
-      let release = () => {};
-      const fail = (error: Error) => {
-        if (settled) return;
-        settled = true;
+      const settle = (done: () => void) => () => {
         release();
-        reject(error);
+        done();
       };
-      const timeout = setTimeout(() => {
-        fail(new Error("Connection timeout"));
-      }, REQUEST_TIMEOUT_MS);
-      const onConnect = () => {
-        if (settled) return;
-        settled = true;
-        release();
-        resolve();
-      };
-      const onError = (error: Error) => fail(error);
-      const cleanup = () => {
+      const onConnect = settle(resolve);
+      const onError = (error: Error) => settle(() => reject(error))();
+      const timeout = setTimeout(() => onError(new Error("Connection timeout")), REQUEST_TIMEOUT_MS);
+      const release = this._trackWaiter(reject, () => {
         clearTimeout(timeout);
         this.socket.off("connect", onConnect);
         this.socket.off("connect_error", onError);
-      };
-      release = this._trackWaiter(fail, cleanup);
+      });
       this.socket.once("connect", onConnect);
       this.socket.once("connect_error", onError);
     });
@@ -817,12 +676,9 @@ export class SocketTransport extends EventEmitter implements Transport {
   // ── Request/Response ─────────────────────────────────────────────
 
   /**
-   * A call waits for a connected socket and its hello however long the
-   * line is down: nothing has run until it goes out, and its budget starts
-   * then. A GET, or a write with an idempotency key, whose answer the wire
-   * drops goes again under the same session with what is left of its
-   * budget. Any other write goes out once: the server may have done the
-   * work, so a drop rejects it.
+   * Waits for the line however long it is down; its time starts when it goes out. A GET, or a write
+   * with an idempotency key, goes again when the wire drops its answer. Any other write goes out
+   * once: the server may have done the work.
    */
   private async fetch(
     method: string,
@@ -860,8 +716,6 @@ export class SocketTransport extends EventEmitter implements Transport {
         if (!wireLoss.has(error as Error)) throw error;
         if (deadline === undefined) continue;
         if (!repeatable || Date.now() >= deadline) throw error;
-        // A declared budget keeps the stall clock off the call: the drop
-        // already cost one rebuild, and a slow answer must not cost another.
         attempt = { ...options, timeout: deadline - Date.now() };
       }
     }
@@ -893,13 +747,6 @@ export class SocketTransport extends EventEmitter implements Transport {
         timer: timeout,
         reject,
         sentAt: Date.now(),
-        // A caller that declared its own timeout has told us the
-        // budget for this call; the watchdog must not second-guess it
-        // at the stale window. Server work that legitimately runs for
-        // tens of seconds (LLM generation, imports) is the sole
-        // in-flight RPC exactly when the user is waiting on it, and
-        // tearing the socket down mid-wait rejects a call the server
-        // goes on to complete and persist.
         watchdogExempt: options?.timeout !== undefined,
       });
 

@@ -1,11 +1,4 @@
-/**
- * @parcae/sdk — createClient()
- *
- * Sessions live in the transport. The auth adapter is the source of
- * truth for tokens; the transport handles handshake + reconnect via
- * the hello/resync protocol. See `transports/socket.ts` for the
- * wire contract.
- */
+/** One connection to a Parcae backend, and the models bound to it. */
 
 import { Model, FrontendAdapter } from "@parcae/model";
 import type { Transport, RequestOptions } from "@parcae/model";
@@ -22,34 +15,15 @@ import type { ConnectionMachine } from "./connection-machine";
 export interface ClientConfig {
   url: string;
   version?: string;
-  /**
-   * Token resolver — called once before the initial hello and once
-   * per reconnect. Return `null` for anonymous sessions.
-   */
+  /** The current token, read before every `hello`; null for nobody. */
   getToken: () => Promise<string | null>;
-  /**
-   * socket.io transports list. Defaults to `["websocket"]`. Pass
-   * `["polling"]` on runtimes without a WebSocket global (e.g. Lynx
-   * PrimJS in a custom native shell).
-   */
+  /** socket.io transports. Default `["websocket"]`; `["polling"]` where there is no WebSocket. */
   transports?: ("websocket" | "polling")[];
-  /**
-   * Extra headers attached to the socket handshake. Applied in Node
-   * and React Native; browsers ignore them for WebSocket transport.
-   * Pass a stable reference when this config is created during render.
-   */
+  /** Headers of the socket handshake; a browser sends none. */
   extraHeaders?: Record<string, string>;
-  /**
-   * Dial the socket at construction (default `true`). Pass `false`
-   * for a connection-less client — e.g. one created at module scope
-   * for SSR, where the session must stay `pending` and no socket may
-   * leave the render server. `reconnect()` dials on demand.
-   */
+  /** `false` dials only on `reconnect()`, for a server render whose session stays `pending`. Default `true`. */
   autoConnect?: boolean;
-  /**
-   * Watchdog stale threshold in ms; `0` disables the transport
-   * watchdog. Default 8000. See SocketTransportConfig.
-   */
+  /** See `SocketTransportConfig`. */
   watchdogStaleMs?: number;
   /**
    * Whether a plain `find()`/`first()` subscribes on the server (default `true`). Pass `false` for a
@@ -149,14 +123,7 @@ export function createClient(config: ClientConfig): ParcaeClient {
   return client;
 }
 
-/**
- * Run one isolated operation on its own physical socket and always
- * release that socket afterward. For one-shot background work — a push
- * action, a headless task — that must never share the Provider-owned
- * client or leave a session-bearing socket open when it finishes.
- * Query models through `client.bind(Model)`; the global Model binding
- * is never touched.
- */
+/** Runs `operation` on a socket of its own and always closes it: for one task in the background. */
 export async function withIsolatedClient<T>(
   config: ClientConfig,
   operation: (client: ParcaeClient) => Promise<T>,

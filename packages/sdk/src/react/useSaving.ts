@@ -1,14 +1,8 @@
 "use client";
 
-/**
- * useSaving — returns true when a Model instance has in-flight save/patch operations.
- *
- * Reads `model.__savingCount` and listens for "patched"/"saved" events
- * to re-render when the count changes.
- */
-
 import { useCallback, useSyncExternalStore } from "react";
 
+/** Whether a save or a patch of `model` is on its way. */
 export function useSaving(model: any): boolean {
   const subscribe = useCallback(
     (onChange: () => void) => {
@@ -18,10 +12,6 @@ export function useSaving(model: any): boolean {
     },
     [model],
   );
-  const getSnapshot = useCallback(
-    () => Boolean(model?.__savingCount),
-    [model],
-  );
-
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const read = () => Boolean(model?.__savingCount);
+  return useSyncExternalStore(subscribe, read, read);
 }

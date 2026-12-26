@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { QuerySubscriptionManager, parsePositiveInteger } from "../services/subscriptions";
+import { createTestManager, type TestManager } from "./subscription-test";
 
 // ─── Mock Data ───────────────────────────────────────────────────────────────
 
@@ -40,6 +40,7 @@ function makeMockQuery(
         if (prop === "count") return async () => getResults().length;
         if (prop === "exec") {
           return () => ({
+            _single: {},
             toSQL: () => ({
               sql: `SELECT * FROM ${modelType}s WHERE ${sqlIdentity}`,
               bindings: [],
@@ -77,6 +78,7 @@ function makePrivateUserQuery(getCredits: () => number) {
         }
         if (prop === "exec") {
           return () => ({
+            _single: {},
             toSQL: () => ({
               sql: "SELECT * FROM users WHERE id = ?",
               bindings: ["u1"],
@@ -108,7 +110,7 @@ function createQuerySource(initialResults: Record<string, any>[] = []) {
 function createTrackedQuerySource(
   modelType: string,
   initialResults: Record<string, any>[],
-  options: { adapter?: any; sql?: string; limit?: number } = {},
+  options: { sql?: string; limit?: number } = {},
 ) {
   let currentResults = initialResults;
   let nextTargetedError: Error | null = null;
@@ -119,7 +121,6 @@ function createTrackedQuerySource(
   });
   const makeChain = (ids: string[] | null = null): any => {
     const chain: any = {
-      __adapter: options.adapter,
       __modelClass: { type: modelType },
       __modelType: modelType,
       clearLimit: () => chain,
@@ -167,7 +168,7 @@ function createTrackedQuerySource(
 describe("QuerySubscriptionManager", () => {
   let source: ReturnType<typeof createQuerySource>;
   let emitted: Array<{ socketId: string; event: string; data: any }>;
-  let manager: QuerySubscriptionManager;
+  let manager: TestManager;
 
   beforeEach(() => {
     source = createQuerySource([]);
@@ -179,13 +180,18 @@ describe("QuerySubscriptionManager", () => {
     // keep the existing assertions intact — the dedicated
     // `coalescing` describe block constructs its own managers with
     // realistic windows.
-    manager = new QuerySubscriptionManager(
+    watch();
+  });
+
+  /** Starts over, with some of the database reads replaced. */
+  function watch(adapter?: Record<string, unknown>): TestManager {
+    return (manager = createTestManager(
       (socketId, event, data) => {
         emitted.push({ socketId, event, data });
       },
-      { debounceMs: 0, maxWaitMs: 0 },
-    );
-  });
+      { debounceMs: 0, maxWaitMs: 0, adapter },
+    ));
+  }
 
   // ── Subscribe ──────────────────────────────────────────────────────
 
@@ -204,30 +210,6 @@ describe("QuerySubscriptionManager", () => {
       expect(sub.totalCount).toBe(2);
       expect(sub.items[0]).toEqual({ id: "p1", name: "Project 1" });
       expect(sub.items[1]).toEqual({ id: "p2", name: "Project 2" });
-    });
-
-    it("executes subscription cache reads through the primary adapter", async () => {
-      const find = vi.fn(async () => {
-        throw new Error("read replica should not be used");
-      });
-      const executeSubscriptionQuery = vi.fn(async () => [
-        { sanitize: () => row("p1", { name: "Primary" }) },
-      ]);
-      const query: any = {
-        __adapter: { executeSubscriptionQuery },
-        __modelType: "project",
-        clone: () => query,
-        exec: () => ({
-          toSQL: () => ({ sql: "SELECT primary", bindings: [] }),
-        }),
-        find,
-      };
-
-      const sub = await manager.subscribe({ socketId: "s1", query });
-
-      expect(sub.items).toEqual([row("p1", { name: "Primary" })]);
-      expect(executeSubscriptionQuery).toHaveBeenCalledWith(query);
-      expect(find).not.toHaveBeenCalled();
     });
 
     it("should deduplicate subscriptions with same query", async () => {
@@ -256,6 +238,7 @@ describe("QuerySubscriptionManager", () => {
       const chain: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT concurrent", bindings: [] }),
         }),
         clone: () => chain,
@@ -287,9 +270,12 @@ describe("QuerySubscriptionManager", () => {
       const query: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT creation-race", bindings: [] }),
         }),
         clone: () => query,
+        whereIn: () => query,
+        clearLimit: () => query,
         find: async () => {
           findCalls++;
           const result = row("p1", {
@@ -309,9 +295,11 @@ describe("QuerySubscriptionManager", () => {
       });
       release();
 
-      await expect(subscribing).resolves.toMatchObject({
-        items: [row("p1", { name: "after" })],
-      });
+      expect((await subscribing).items).toEqual([row("p1", { name: "before" })]);
+      await tick();
+      expect(emitted.map(({ data }) => data.ops)).toEqual([
+        [{ op: "update", id: "p1", patch: [{ op: "replace", path: "/name", value: "after" }] }],
+      ]);
       expect(findCalls).toBe(2);
     });
 
@@ -354,6 +342,7 @@ describe("QuerySubscriptionManager", () => {
       const chain: any = {
         __modelType: "document",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT claim_guarded", bindings: [] }),
         }),
         clone: () => chain,
@@ -397,8 +386,8 @@ describe("QuerySubscriptionManager", () => {
       );
       const query: any = {
         __modelType: "asset",
-        __adapter: { batchFindByType: batch },
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT expanded", bindings: [] }),
         }),
         clone: () => query,
@@ -408,11 +397,10 @@ describe("QuerySubscriptionManager", () => {
         {
           refField: "file",
           targetType: "file",
-          targetClass: class File {},
           projection: null,
         },
       ];
-      const sub = await manager.subscribe({
+      const sub = await watch({ batchFindByType: batch }).subscribe({
         socketId: "s1",
         query,
         expand,
@@ -459,13 +447,13 @@ describe("QuerySubscriptionManager", () => {
       expect(manager.stats.queries).toBe(2);
     });
 
-    it("caps subscriptions per socket and returns empty items on overflow", async () => {
+    it("refuses a socket more live queries than its cap", async () => {
       // Use a small explicit cap so we don't burn time creating 500
       // distinct queries (the default in production). The
       // configurability itself is what's being tested — runaway
       // detection at the limit is observable at any cap size.
       const CAP = 10;
-      const cappedManager = new QuerySubscriptionManager(
+      const cappedManager = createTestManager(
         (socketId, event, data) => {
           emitted.push({ socketId, event, data });
         },
@@ -480,14 +468,13 @@ describe("QuerySubscriptionManager", () => {
       }
       expect(cappedManager.stats.queries).toBe(CAP);
 
-      // The (CAP+1)th subscription is rejected — returns the hash so
-      // the client can correlate but with an empty items list.
-      const overflow = await cappedManager.subscribe({
-        socketId: "attacker",
-        query: source.query("project", `bucket_overflow`),
-      });
-      expect(overflow.items).toEqual([]);
-      // The rejected subscription was NOT cached server-side.
+      // An empty list would read as "nothing matches".
+      await expect(
+        cappedManager.subscribe({
+          socketId: "attacker",
+          query: source.query("project", `bucket_overflow`),
+        }),
+      ).rejects.toMatchObject({ status: 429 });
       expect(cappedManager.stats.queries).toBe(CAP);
 
       // A DIFFERENT socket isn't affected by attacker's quota.
@@ -507,7 +494,7 @@ describe("QuerySubscriptionManager", () => {
       const makeQuery = (sql: string) => {
         const chain: any = {
           __modelType: "project",
-          exec: () => ({ toSQL: () => ({ sql, bindings: [] }) }),
+          exec: () => ({ _single: {}, toSQL: () => ({ sql, bindings: [] }) }),
           clone: () => chain,
           find: async () => {
             findCalls++;
@@ -517,7 +504,7 @@ describe("QuerySubscriptionManager", () => {
         };
         return chain;
       };
-      const cappedManager = new QuerySubscriptionManager(() => {}, {
+      const cappedManager = createTestManager(() => {}, {
         maxSubscriptionsPerSocket: 2,
       });
 
@@ -526,11 +513,9 @@ describe("QuerySubscriptionManager", () => {
           socketId: "resync-socket",
           query: makeQuery(`query_${index}`),
         }));
-      await Promise.resolve();
-
+      await expect(attempts[2]).rejects.toMatchObject({ status: 429 });
+      await expect(attempts[3]).rejects.toMatchObject({ status: 429 });
       expect(findCalls).toBe(2);
-      await expect(attempts[2]).resolves.toMatchObject({ items: [] });
-      await expect(attempts[3]).resolves.toMatchObject({ items: [] });
       release();
       const accepted = await Promise.all(attempts.slice(0, 2));
       expect(accepted.every((result) => result.items.length === 1)).toBe(true);
@@ -542,12 +527,13 @@ describe("QuerySubscriptionManager", () => {
     });
 
     it("releases a reserved subscription slot when creation fails", async () => {
-      const cappedManager = new QuerySubscriptionManager(() => {}, {
+      const cappedManager = createTestManager(() => {}, {
         maxSubscriptionsPerSocket: 1,
       });
       const failed: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "failed-query", bindings: [] }),
         }),
         clone: () => failed,
@@ -569,7 +555,7 @@ describe("QuerySubscriptionManager", () => {
 
     it("re-subscribing to a cached hash on the same socket doesn't count against the cap", async () => {
       const CAP = 10;
-      const cappedManager = new QuerySubscriptionManager(
+      const cappedManager = createTestManager(
         (socketId, event, data) => {
           emitted.push({ socketId, event, data });
         },
@@ -638,14 +624,14 @@ describe("QuerySubscriptionManager", () => {
         query: source.query("file"),
       });
 
-      manager.unsubscribeAll("s1");
+      manager.close("s1");
 
       expect(manager.stats.queries).toBe(0);
       expect(manager.stats.sockets).toBe(0);
     });
 
     it("cancels a pending reservation before cache creation completes", async () => {
-      const probe = new QuerySubscriptionManager(() => {});
+      const probe = createTestManager(() => {});
       const queryIdentity = "pending-cancel";
       const hash = (
         await probe.subscribe({
@@ -653,7 +639,7 @@ describe("QuerySubscriptionManager", () => {
           query: source.query("project", queryIdentity),
         })
       ).hash;
-      probe.unsubscribeAll("probe");
+      probe.close("probe");
 
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
@@ -662,6 +648,7 @@ describe("QuerySubscriptionManager", () => {
       const query: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({
             sql: `SELECT * FROM projects WHERE ${queryIdentity}`,
             bindings: [],
@@ -679,7 +666,7 @@ describe("QuerySubscriptionManager", () => {
       manager.unsubscribe("s1", hash);
       release();
 
-      await expect(pending).resolves.toEqual({ hash, items: [], totalCount: 0 });
+      await expect(pending).resolves.toMatchObject({ hash, items: [row("p1")], totalCount: 1 });
       expect(manager.stats).toEqual({ queries: 0, subscribers: 0, sockets: 0 });
     });
 
@@ -691,6 +678,7 @@ describe("QuerySubscriptionManager", () => {
       const query: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT disconnect-race", bindings: [] }),
         }),
         clone: () => query,
@@ -702,10 +690,10 @@ describe("QuerySubscriptionManager", () => {
 
       const pending = manager.subscribe({ socketId: "gone", query });
       await Promise.resolve();
-      manager.unsubscribeAll("gone");
+      manager.close("gone");
       release();
-      await pending;
 
+      await expect(pending).rejects.toThrow("Session changed");
       expect(manager.stats).toEqual({ queries: 0, subscribers: 0, sockets: 0 });
     });
 
@@ -718,6 +706,7 @@ describe("QuerySubscriptionManager", () => {
       const query: any = {
         __modelType: "project",
         exec: () => ({
+          _single: {},
           toSQL: () => ({ sql: "SELECT cache-generation", bindings: [] }),
         }),
         clone: () => query,
@@ -984,8 +973,7 @@ describe("QuerySubscriptionManager", () => {
       });
 
       source.setResults([row("p1", { name: "A-updated" })]);
-      // Only project changed
-      manager.onModelChange("project");
+      manager.onModelChange("project", { table: "projects", op: "update", id: "p1" });
       await tick();
 
       // Only s1 should get the emission (project subscriber)
@@ -1089,10 +1077,8 @@ describe("QuerySubscriptionManager", () => {
 
     it("turns away a changed row its own steps reject without a scoped read", async () => {
       const stored = new Map([["p2", { __data: { id: "p2", owner: "other" } }]]);
-      const tracked = createTrackedQuerySource("project", [row("p1", { owner: "me" })], {
-        adapter: { batchFindByType: async () => stored },
-      });
-      await manager.subscribe({
+      const tracked = createTrackedQuerySource("project", [row("p1", { owner: "me" })]);
+      await watch({ batchFindByType: async () => stored }).subscribe({
         socketId: "s1",
         query: tracked.query,
         steps: [{ method: "where", args: ["owner", "me"] }],
@@ -1113,9 +1099,8 @@ describe("QuerySubscriptionManager", () => {
       const tracked = createTrackedQuerySource("project", [row("p1", { name: "A" })], {
         sql: "SELECT * FROM projects LIMIT 1",
         limit: 1,
-        adapter: { executeSubscriptionCount: async () => 1 },
       });
-      await manager.subscribe({ socketId: "s1", query: tracked.query });
+      await watch({ executeSubscriptionCount: async () => 1 }).subscribe({ socketId: "s1", query: tracked.query });
       tracked.setResults([row("p1", { name: "A2" })]);
 
       manager.onModelChange("project", {
@@ -1155,9 +1140,8 @@ describe("QuerySubscriptionManager", () => {
       const tracked = createTrackedQuerySource("project", [row("p1", { name: "A" })], {
         sql: "SELECT * FROM projects LIMIT 1",
         limit: 1,
-        adapter: { executeSubscriptionCount: async () => 2 },
       });
-      await manager.subscribe({ socketId: "s1", query: tracked.query });
+      await watch({ executeSubscriptionCount: async () => 2 }).subscribe({ socketId: "s1", query: tracked.query });
       tracked.setResults([row("p1", { name: "A2" })]);
 
       manager.onModelChange("project", {
@@ -1294,17 +1278,15 @@ describe("QuerySubscriptionManager", () => {
       const tracked = createTrackedQuerySource(
         "asset",
         [row("a1", { file: "f1" }), row("a2", { file: "f2" })],
-        { adapter },
       );
       const expand: any = [
         {
           refField: "file",
           targetType: "file",
-          targetClass: { type: "file" },
           projection: null,
         },
       ];
-      await manager.subscribe({
+      await watch(adapter).subscribe({
         socketId: "s1",
         query: tracked.query,
         expand,
@@ -1345,15 +1327,16 @@ describe("QuerySubscriptionManager", () => {
           return found;
         },
       };
-      const tracked = createTrackedQuerySource("asset", [row("a1", { file: "f1" })], { adapter });
+      const tracked = createTrackedQuerySource("asset", [row("a1", { file: "f1" })]);
       const expand: any = [{ refField: "file", targetType: "file", projection: null }];
-      const { hash } = await manager.subscribe({ socketId: "s1", query: tracked.query, expand });
+      await watch(adapter).subscribe({ socketId: "s1", query: tracked.query, expand });
 
       tracked.setResults([row("a1", { file: "f2" })]);
       change("assets", "a1");
       await tick();
 
-      expect(manager.rows("s1", hash)[0]!.file.url).toBe("after");
+      const { items } = await manager.subscribe({ socketId: "s2", query: tracked.query, expand });
+      expect(items[0]!.file.url).toBe("after");
     });
   });
 
@@ -1429,7 +1412,7 @@ describe("QuerySubscriptionManager", () => {
 
     it("should handle unsubscribeAll for non-existent socket", () => {
       // Should not throw
-      manager.unsubscribeAll("nonexistent");
+      manager.close("nonexistent");
     });
 
     it("should update cached results after reeval for next diff", async () => {
@@ -1523,7 +1506,7 @@ describe("QuerySubscriptionManager", () => {
 
   describe("coalescing", () => {
     it("flushes the first signal of a window on the leading edge", async () => {
-      const fast = new QuerySubscriptionManager(
+      const fast = createTestManager(
         (socketId, event, data) => {
           emitted.push({ socketId, event, data });
         },
@@ -1548,7 +1531,7 @@ describe("QuerySubscriptionManager", () => {
 
     it("collapses a burst of onModelChange into a single re-eval", async () => {
       // Use realistic windows so we observe coalescing in practice.
-      const fast = new QuerySubscriptionManager(
+      const fast = createTestManager(
         (socketId, event, data) => {
           emitted.push({ socketId, event, data });
         },
@@ -1579,7 +1562,7 @@ describe("QuerySubscriptionManager", () => {
     });
 
     it("max-wait forces a re-eval during a sustained write storm", async () => {
-      const fast = new QuerySubscriptionManager(
+      const fast = createTestManager(
         (socketId, event, data) => {
           emitted.push({ socketId, event, data });
         },
@@ -1630,8 +1613,7 @@ describe("QuerySubscriptionManager", () => {
               sanitize: () => r,
             })),
           exec: () => ({
-            sql: "SELECT * FROM projects WHERE realtime_override",
-            bindings: [],
+            _single: {},
             toSQL: () => ({
               sql: "SELECT * FROM projects WHERE realtime_override",
               bindings: [],
@@ -1643,7 +1625,7 @@ describe("QuerySubscriptionManager", () => {
       };
 
       const ownEmitted: any[] = [];
-      const m = new QuerySubscriptionManager(
+      const m = createTestManager(
         (socketId, event, data) => {
           ownEmitted.push({ socketId, event, data });
         },
@@ -1703,10 +1685,11 @@ describe("QuerySubscriptionManager", () => {
       // s1 polls with force: true. The drift is detected, every
       // subscriber receives the update, and the response carries
       // the freshly-rebuilt items.
-      const force = await manager.subscribe(
-        { socketId: "s1", query: source.query("project") },
-        { force: true },
-      );
+      const force = await manager.subscribe({
+        socketId: "s1",
+        query: source.query("project"),
+        force: true,
+      });
 
       expect(force.hash).toBe(sub1.hash);
       expect(force.items).toEqual([{ id: "p1", name: "A-drifted" }]);
@@ -1768,7 +1751,7 @@ describe("QuerySubscriptionManager", () => {
               };
             }
             if (prop === "exec") {
-              return () => ({ toSQL: () => ({ sql: "gated", bindings: [] }) });
+              return () => ({ _single: {}, toSQL: () => ({ sql: "gated", bindings: [] }) });
             }
             if (prop === "clone") return () => chain;
             return (..._args: any[]) => chain;
@@ -1792,7 +1775,7 @@ describe("QuerySubscriptionManager", () => {
       // result. It waits for the in-flight run, then runs a fresh
       // one: the in-flight read may predate the drift being polled.
       results = [row("p1", { name: "A-drifted" })];
-      const forcePromise = manager.subscribe({ socketId: "s1", query: chain }, { force: true });
+      const forcePromise = manager.subscribe({ socketId: "s1", query: chain, force: true });
       await new Promise((r) => setTimeout(r, 5));
       expect(findCalls).toBe(2);
 
@@ -1831,7 +1814,7 @@ describe("QuerySubscriptionManager", () => {
                 };
               }
               if (prop === "exec") {
-                return () => ({ toSQL: () => ({ sql, bindings: [] }) });
+                return () => ({ _single: {}, toSQL: () => ({ sql, bindings: [] }) });
               }
               if (prop === "clone") return () => chain;
               return (..._args: any[]) => chain;
@@ -1842,7 +1825,7 @@ describe("QuerySubscriptionManager", () => {
       };
 
       const REEVAL_CAP = 2;
-      const m = new QuerySubscriptionManager(() => {}, {
+      const m = createTestManager(() => {}, {
         debounceMs: 0,
         maxWaitMs: 0,
         reevalConcurrency: REEVAL_CAP,
@@ -1856,7 +1839,7 @@ describe("QuerySubscriptionManager", () => {
 
       gateOpen = false;
       peak = 0;
-      const polls = queries.map((query) => m.subscribe({ socketId: "s1", query }, { force: true }));
+      const polls = queries.map((query) => m.subscribe({ socketId: "s1", query, force: true }));
       await new Promise((r) => setTimeout(r, 5));
       expect(peak).toBe(REEVAL_CAP);
 
@@ -1866,7 +1849,7 @@ describe("QuerySubscriptionManager", () => {
         expect(peak).toBeLessThanOrEqual(REEVAL_CAP);
       }
       await Promise.all(polls);
-      expect(m.reevalInFlight).toBe(0);
+      expect(inFlight).toBe(0);
     });
   });
 
@@ -1906,41 +1889,7 @@ describe("QuerySubscriptionManager", () => {
   });
 });
 
-describe("parsePositiveInteger", () => {
-  it("accepts finite positive integers", () => {
-    expect(parsePositiveInteger("8", "limit")).toBe(8);
-    expect(parsePositiveInteger(12, "limit")).toBe(12);
-  });
-
-  it.each(["NaN", "Infinity", "1.5", "0", "-1"])("rejects invalid safeguard value %s", (value) => {
-    expect(() => parsePositiveInteger(value, "limit")).toThrow(
-      "limit must be a finite positive integer",
-    );
-  });
-});
-
-// ─── DOL-1047: concurrency cap + Socket.IO rooms ────────────────────────────
-//
-// Three new contracts pinned here:
-//
-//   1. Re-eval semaphore — a burst of scheduled refreshes across N
-//      distinct cached queries does NOT launch N simultaneous DB
-//      round-trips. The manager caps in-flight re-evals at
-//      `reevalConcurrency` (default 8), so the worst-case pool load
-//      from a write-storm stays bounded.
-//
-//   2. Socket.IO room broadcast — when the constructor is given an
-//      `emitToRoom` callback (and `joinRoom`/`leaveRoom`), every
-//      subscriber for a given cached query joins `query:${hash}` and
-//      re-eval emits ONCE via the room instead of N×emitToSocket.
-//
-//   3. Per-row clone — `jsonClone` (JSON.parse(JSON.stringify(...)))
-//      gets replaced with a single recursive walker that converts
-//      Date → ISO string but skips the intermediate string
-//      materialisation. Behavioural smoke: dates still come back as
-//      ISO strings in the cached result.
-
-describe("QuerySubscriptionManager — re-eval concurrency cap (DOL-1047)", () => {
+describe("QuerySubscriptionManager — re-eval concurrency cap", () => {
   it("limits concurrent in-flight re-evals to `reevalConcurrency`", async () => {
     const source = createQuerySource([row("p1")]);
 
@@ -1973,7 +1922,7 @@ describe("QuerySubscriptionManager — re-eval concurrency cap (DOL-1047)", () =
               };
             }
             if (prop === "exec") {
-              return () => ({ toSQL: () => ({ sql, bindings: [] }) });
+              return () => ({ _single: {}, toSQL: () => ({ sql, bindings: [] }) });
             }
             if (prop === "clone") return () => chain;
             return (..._args: any[]) => chain;
@@ -1984,7 +1933,7 @@ describe("QuerySubscriptionManager — re-eval concurrency cap (DOL-1047)", () =
     };
 
     const REEVAL_CAP = 3;
-    const m = new QuerySubscriptionManager(() => {}, {
+    const m = createTestManager(() => {}, {
       debounceMs: 0,
       maxWaitMs: 0,
       reevalConcurrency: REEVAL_CAP,
@@ -2007,7 +1956,6 @@ describe("QuerySubscriptionManager — re-eval concurrency cap (DOL-1047)", () =
     // With cap=REEVAL_CAP, at most REEVAL_CAP `_execQuery` bodies
     // should be paused-and-waiting in the gate at the same time.
     expect(peak).toBe(REEVAL_CAP);
-    expect(m.reevalInFlight).toBe(REEVAL_CAP);
 
     // Drain the waiters in chunks and verify the semaphore lets the
     // next batch in as old ones finish — never exceeding the cap.
@@ -2020,105 +1968,60 @@ describe("QuerySubscriptionManager — re-eval concurrency cap (DOL-1047)", () =
   });
 });
 
-describe("QuerySubscriptionManager — Socket.IO room broadcast (DOL-1047)", () => {
-  it("when emitToRoom is provided, emits ONCE per cached query (not per-subscriber)", async () => {
-    const source = createQuerySource([row("p1", { name: "first" })]);
-    const perSocket: Array<{ socketId: string; event: string }> = [];
-    const perRoom: Array<{ room: string; event: string; data: any }> = [];
-    const joins: Array<{ socketId: string; room: string }> = [];
-    const leaves: Array<{ socketId: string; room: string }> = [];
-
-    const m = new QuerySubscriptionManager(
-      {
-        emitToSocket: (socketId, event) => {
-          perSocket.push({ socketId, event });
-        },
-        emitToRoom: (room, event, data) => {
-          perRoom.push({ room, event, data });
-        },
-        joinRoom: (socketId, room) => {
-          joins.push({ socketId, room });
-        },
-        leaveRoom: (socketId, room) => {
-          leaves.push({ socketId, room });
+describe("QuerySubscriptionManager — a refresh that fails", () => {
+  it("tries again until the change reaches its listeners", async () => {
+    let failing = false;
+    let results = [row("p1", { name: "before" })];
+    const frames: any[] = [];
+    const manager = createTestManager((_socketId, _event, data) => frames.push(data), {
+      debounceMs: 0,
+      maxWaitMs: 0,
+      adapter: {
+        executeSubscriptionQuery: async () => {
+          if (failing) throw new Error("too many connections");
+          return results.map((item) => ({ __data: item, sanitize: () => item }));
         },
       },
-      { debounceMs: 0, maxWaitMs: 0 },
-    );
-
-    const sub1 = await m.subscribe({
-      socketId: "s1",
-      query: source.query("project"),
     });
-    await m.subscribe({
-      socketId: "s2",
-      query: source.query("project"),
-    });
-    await m.subscribe({
-      socketId: "s3",
-      query: source.query("project"),
-    });
+    await manager.subscribe({ socketId: "s1", query: createQuerySource().query("project") });
 
-    // Joining the room is done at subscribe-time so the manager
-    // doesn't need a socket reference when it later broadcasts.
-    expect(joins).toEqual([
-      { socketId: "s1", room: `query:${sub1.hash}` },
-      { socketId: "s2", room: `query:${sub1.hash}` },
-      { socketId: "s3", room: `query:${sub1.hash}` },
-    ]);
+    failing = true;
+    results = [row("p1", { name: "after" })];
+    manager.onModelChange("project", { table: "projects", op: "update", id: "p1" });
+    await tick();
+    expect(frames).toEqual([]);
 
-    // Trigger a re-eval that changes the data.
-    source.setResults([row("p1", { name: "second" })]);
-    m.onModelChange("project");
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Single room broadcast — not N per-socket emits.
-    expect(perRoom).toHaveLength(1);
-    expect(perRoom[0]!.room).toBe(`query:${sub1.hash}`);
-    expect(perRoom[0]!.event).toBe(`query:${sub1.hash}`);
-    expect(perSocket).toHaveLength(0);
-
-    // Unsubscribe must mirror the join with a leave.
-    m.unsubscribe("s2", sub1.hash);
-    expect(leaves).toContainEqual({
-      socketId: "s2",
-      room: `query:${sub1.hash}`,
-    });
-  });
-
-  it("falls back to per-socket emit when only the legacy emitToSocket callback is provided", async () => {
-    const source = createQuerySource([row("p1", { name: "first" })]);
-    const perSocket: Array<{ socketId: string; event: string }> = [];
-
-    const m = new QuerySubscriptionManager(
-      (socketId, event) => {
-        perSocket.push({ socketId, event });
-      },
-      { debounceMs: 0, maxWaitMs: 0 },
-    );
-
-    const sub = await m.subscribe({
-      socketId: "s1",
-      query: source.query("project"),
-    });
-    await m.subscribe({
-      socketId: "s2",
-      query: source.query("project"),
-    });
-
-    source.setResults([row("p1", { name: "second" })]);
-    m.onModelChange("project");
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Backward-compat path: one emit per subscriber.
-    expect(perSocket).toEqual([
-      { socketId: "s1", event: `query:${sub.hash}` },
-      { socketId: "s2", event: `query:${sub.hash}` },
-    ]);
+    failing = false;
+    await vi.waitFor(() => expect(frames).toHaveLength(1), { timeout: 3_000 });
+    expect(frames[0].ops[0].patch).toEqual([{ op: "replace", path: "/name", value: "after" }]);
   });
 });
 
-describe("QuerySubscriptionManager — Date safety on re-eval clone (DOL-1047)", () => {
+describe("QuerySubscriptionManager — an answer during a refresh", () => {
+  it("never holds a change whose frame is still to come", async () => {
+    let results = [row("p1", { name: "before" })];
+    const frames: any[] = [];
+    const manager = createTestManager((_socketId, _event, data) => frames.push(data), {
+      debounceMs: 0,
+      adapter: {
+        executeSubscriptionQuery: async () =>
+          results.map((item) => ({ __data: item, sanitize: () => item })),
+      },
+    });
+    const query = createQuerySource().query("project");
+    const { rows } = await manager.subscribe({ socketId: "s1", query });
+
+    results = [row("p1", { name: "after" })];
+    manager.refreshAll();
+    for (let step = 0; step < 100; step++) {
+      expect(rows()[0]!.name).toBe(frames.length ? "after" : "before");
+      await Promise.resolve();
+    }
+    expect(frames).toHaveLength(1);
+  });
+});
+
+describe("QuerySubscriptionManager — Date safety on re-eval clone", () => {
   it("preserves Date → ISO string coercion on rows after re-eval", async () => {
     const source = createQuerySource([
       row("p1", {
@@ -2126,7 +2029,7 @@ describe("QuerySubscriptionManager — Date safety on re-eval clone (DOL-1047)",
         updatedAt: new Date("2024-01-01T00:00:00Z"),
       }),
     ]);
-    const m = new QuerySubscriptionManager(() => {}, { debounceMs: 0, maxWaitMs: 0 });
+    const m = createTestManager(() => {}, { debounceMs: 0, maxWaitMs: 0 });
 
     const sub = await m.subscribe({
       socketId: "s1",

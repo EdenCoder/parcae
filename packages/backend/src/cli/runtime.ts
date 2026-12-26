@@ -21,10 +21,7 @@ import type { Knex } from "knex";
 import knexFactory from "knex";
 import { parseConfig } from "../config";
 import { detectEngine, type Engine } from "../adapters/engine";
-import {
-  discoverMigrations,
-  listMigrationFiles,
-} from "../adapters/migration-discovery";
+import { discoverMigrations } from "../adapters/migration-discovery";
 import { clearMigrations, getMigrations } from "../routing/migration";
 import type { MigrationEntry } from "../routing/migration";
 import { MIGRATIONS_TABLE } from "../adapters/migrations";
@@ -206,6 +203,3 @@ export function timestamp(date: Date = new Date()): string {
     pad(date.getUTCSeconds())
   );
 }
-
-/** Re-export for command files, avoiding circular imports. */
-export { listMigrationFiles };

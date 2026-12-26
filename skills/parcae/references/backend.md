@@ -23,7 +23,7 @@ const app = createApp({
   root: process.cwd(),          // resolve relative paths from here (default process.cwd())
 });
 
-await app.start({ port: 3000, dev: true });
+await app.start({ port: 3000 });
 ```
 
 ### AppConfig (full option set)
@@ -39,39 +39,32 @@ await app.start({ port: 3000, dev: true });
 | `auth`                   | `AuthAdapter?`                        | Opt-in.                                                                         |
 | `version`                | `string?`                             | Default `"v1"`.                                                                 |
 | `root`                   | `string?`                             | Default `process.cwd()`.                                                        |
-| `modelsPath`             | `string?`                             | Where `reflect.config.json` lives (RTTIST type gen). Auto-detected if unset.   |
-| `onAuthenticatedRequest` | `(req, session, res) => void\|Promise`| Post-auth, pre-dispatch hook. See below.                                        |
+| `modelsPath`             | `string?`                             | The models package, with its `tsconfig.json`. Auto-detected if unset.          |
+| `middleware`             | `Middleware[]?`                       | Runs after the session is known, before `onAuthenticatedRequest`.              |
+| `onAuthenticatedRequest` | `(req, session, res) => void\|Promise`| Runs for each signed-in request, before its route. See below.                  |
 | `maxSubscriptionsPerSocket` | `number?`                          | Default 500. Env `PARCAE_MAX_SUBSCRIPTIONS_PER_SOCKET` overrides.              |
+| `maxClientQueryLimit`    | `number?`                             | The highest `limit` a client may ask for. Default 10,000.                      |
 
 Directory options are **not** auto-defaulted to conventional paths — every directory you want scanned must be passed.
 
-`onAuthenticatedRequest` fires after the session resolves (HTTP and socket-RPC both), before route dispatch. Two uses: (1) telemetry/audit — return a Promise and the async work runs fire-and-forget without blocking; (2) step-up / kill-switch — write a response **synchronously** (e.g. `error(res, 403, ...)`); when `res.writableEnded` is true after the hook returns the framework short-circuits and the route is not dispatched. Async writes cannot short-circuit. Errors thrown by the hook are caught and logged so a faulty hook can't break the request path.
+`onAuthenticatedRequest` refuses a request when it writes the response before it returns, or throws. A
+promise it returns is not waited for, so telemetry costs the request nothing.
 
-### Startup Sequence (`start()`)
+### Start order (`start()`)
 
-0. Parse + validate env config (Zod, `parseConfig`); resolve per-process `RuntimeFlags` (`resolveRuntimeFlags`) and publish them to the service context.
-1. Discover models (array or directory scan via `discoverModels` — picks up any export with a non-empty `static type`).
-2. Generate `.parcae/` schemas (RTTIST/ts-morph, with caching).
-3. Discover migrations (if `migrations` set) — registered via `migration()`, before the DB opens.
-4. Connect Postgres through Knex (pool min 2 / max 25, optional ordinary-read replica via `DATABASE_READ_URL`).
-5. Connect Redis-backed `PubSub` locks and `QueueService` (queue name from `JOB_QUEUE_NAME`, default `"parcae"`). Both have in-process fallbacks when `REDIS_URL` is unset.
-6. Create `BackendAdapter`, `registerModels`, bind it once as the application adapter; detect standard Postgres vs AlloyDB. Independent contexts use `Model.bind()` rather than replacing this binding.
-7. Set up auth (opt-in) — runs **before** `ensureAllTables` so auth-owned tables exist first; runs its own migrations when `ENSURE_SCHEMA=true`.
-8. Run user migrations (`runMigrations`) — gated on `ENSURE_SCHEMA`, before `ensureAllTables`.
-9. `ensureAllTables` — additive DDL — gated on `ENSURE_SCHEMA`.
-10. Create HTTP server (Polka) + Socket.IO; wire `QuerySubscriptionManager`.
-11. For server roles, verify managed-model change triggers and start the dedicated Postgres `ChangeBus` LISTEN connection. `ENSURE_SCHEMA=true` installs the triggers; otherwise missing triggers fail startup with migration guidance. Listener startup failures also fail the app.
-12. Mount auth routes + session-resolve middleware; install per-request `AsyncLocalStorage` context (user + `RefLoader` for batched ref resolution); install the optional `onAuthenticatedRequest` middleware.
-13. Register `/{version}/health`.
-14. Register auto-CRUD routes — **only when `RUN_SERVER` is true** (`registerModelRoutes`).
-15. Auto-discover + import `controllers` / `hooks` / `jobs` / `crons` (files always imported so module side effects fire identically across processes; per-flag gating applied below).
-16. Attach discovered custom routes to Polka — only when `RUN_SERVER` is true.
-17. Start per-job-name BullMQ workers — gated on `RUN_JOBS`.
-18. Schedule in-process crons (croner) — gated on `RUN_CRONS`.
-19. Socket.IO connection handling (RPC `call`, `hello`, `resync`, `route.on()` handlers, query subscribe/unsubscribe) — only when `RUN_SERVER` is true.
-20. Always bind the HTTP listener to `PORT` (even worker-only processes, so health probes work).
+1. Read `.env` and check the environment; find the models and resolve their schemas into `.parcae/`.
+2. Import the migrations, then connect Postgres and Redis.
+3. Set up auth. With `ENSURE_SCHEMA=true`: auth's migrations, the app's, then `ensureAllTables()`.
+   Auth's tables come first, and a rename must run before the additive pass makes an empty table.
+4. With `RUN_SERVER`: check the change triggers, which fails with guidance when one is missing, and
+   start the `LISTEN` connection.
+5. Import `controllers`, `hooks`, `jobs` and `crons`. Every process imports them all, and the flags
+   decide what it then serves and runs. A file that cannot be imported stops the start.
+6. Start the workers and the crons.
+7. Listen on `PORT`, in a worker-only process too, since its host asks the health route.
 
-`stop()` tears down crons, the Postgres ChangeBus, queue, pubsub, optional auth adapter, and both DB pools via `shutdownResources` (errors swallowed per-resource so a slow Redis can't block DB pool close). Startup failures use the same teardown path.
+`stop()`, and a start that fails, close what was opened, each part on its own, so one that hangs or
+fails does not keep the others open. `SCHEMA_ONLY=true` with `ENSURE_SCHEMA=true` exits after step 3.
 
 ## Runtime Flags & Process Roles
 
@@ -82,9 +75,7 @@ A single binary runs in different roles by env. `resolveRuntimeFlags` produces `
 - **`RUN_JOBS`** (default `false`) — `true` = start a worker for every registered job; `false` = none (enqueue still works, jobs wait); `"a,b,c"` = only those job names.
 - **`RUN_CRONS`** (default *follows `RUN_JOBS`*: `true` if `RUN_JOBS != false`, else `false`) — `true` / `false` / `"a,b,c"` name-list, same syntax as `RUN_JOBS`.
 
-`SERVER` and `DAEMON` are **deprecated** (legacy bool env). `RUN_*` wins when both are set; using a legacy var logs a deprecation warning. `DAEMON=true` historically meant hooks+jobs; note `DAEMON` never controlled hooks (they default on regardless).
-
-Boolean env vars are strictly coerced — `{true,false,1,0,yes,no,on,off}` (case-insensitive); anything else is a config error. (`z.coerce.boolean()` is deliberately avoided — it treats `"false"` as truthy, which is how legacy `SERVER`/`DAEMON` silently broke.)
+A boolean variable takes `true/false`, `1/0`, `yes/no` or `on/off`. Anything else is a config error.
 
 ## BackendAdapter
 
@@ -94,7 +85,7 @@ Server-side `ModelAdapter` implementation.
 
 ### Save
 
-New models serialize declared columns plus overflow `data` JSONB and insert via `INSERT ... ON CONFLICT`. Existing models diff the captured save payload (after before-hooks) against `__serverSnapshot`, then apply scalar and nested JSONB changes atomically, with the row locked first when a JSON value changes, through the same SQL builder as `patch()`. Unchanged fields are not written, so unrelated concurrent JSON paths and scalar columns survive. Positional array edits and whole-JSON replacements carry baseline tests; an incompatible concurrent structural edit returns a `409` instead of writing the wrong path. After-save hooks receive the authoritative merged row, while internal diff application does not dispatch patch hooks. PostgreSQL triggers are the only subscription notification source.
+New models serialize declared columns plus overflow `data` JSONB and insert via `INSERT ... ON CONFLICT`. Existing models diff the captured save payload (after before-hooks) against `__serverSnapshot`, then apply scalar and nested JSONB changes atomically, with the row locked first when a JSON value changes, through the same SQL builder as `patch()`. Unchanged fields are not written, so unrelated concurrent JSON paths and scalar columns survive. Positional array edits and whole-JSON replacements carry baseline tests; an incompatible concurrent structural edit returns a `409` instead of writing the wrong path. After-save hooks receive the row as stored, and a save never runs the patch hooks.
 
 ### Overflow Column
 
@@ -103,18 +94,13 @@ New models serialize declared columns plus overflow `data` JSONB and insert via 
 - **Declared columns** — properties present in `__schema` get their own typed Postgres columns.
 - **Overflow** — everything else is JSON-stringified into a single `data` JSONB column.
 
-Arbitrary (undeclared) properties therefore still persist; declared properties just get dedicated columns. On read, `hydrate()` unpacks `data` back to top-level fields, but **schema-known keys win** — overflow only fills keys without a column (matters when a column is promoted from overflow to first-class). (`serialize()` is the write-side counterpart; there is no `deserialize()`.)
+Arbitrary (undeclared) properties therefore still persist; declared properties just get dedicated columns. On read, `hydrate()` unpacks `data` back to top-level fields, but **schema-known keys win** — overflow only fills keys without a column.
 
 ### Atomic JSON Patch
 
-Generates native Postgres JSONB SQL for `json` columns:
-
-- `jsonb_set_lax(..., 'use_json_null')` for `add` / `replace` ops
-- `jsonb_insert()` for array insertions
-- `#-` operator for `remove` ops
-- Direct `SET` for scalar columns
-
-Parent JSON paths are auto-materialised so a deep set into a missing object doesn't fail.
+A patch becomes one `UPDATE` of JSONB expressions, so two writers of one column keep each other's work.
+A missing parent is made: an array before a number or `-`, an object otherwise. A `test` op, or an array
+position that another writer moved, answers 409 and writes nothing.
 
 ### Read/Write Split
 
@@ -129,7 +115,7 @@ Additive DDL only (never drops by default). Skips models with `static managed = 
 
 > **Gotcha — base columns are write-once.** The base columns (`id`, `data`, `createdAt`, `updatedAt`, `tmp`) are emitted **only** in the create branch. The repair branch reconciles declared columns and `tmp`, but **never** re-adds `id` / `data` / `createdAt` / `updatedAt`. A pre-existing table missing `data` cannot be fixed by `ensureAllTables()` — every INSERT then crashes with `column "data" of relation X does not exist`. Never hand-write `CREATE TABLE` for a Parcae model unless you include all base columns yourself; a wrong-shape pre-existing table can only be fixed by DROP + recreate (or a `migration()` that adds the missing columns).
 
-Obsolete-column detection (columns in the DB no longer declared on the model) logs a warning during `ensureAllTables()`; columns are dropped only when `PARCAE_DROP_OBSOLETE_COLUMNS=true`.
+Obsolete-column detection (columns in the DB no longer declared on the model) logs a warning during `ensureAllTables()`; columns are dropped only when `PARCAE_DROP_OBSOLETE_COLUMNS=true`. A JSON field whose column still holds text stops the start: change the column to `jsonb` in a migration.
 
 ### Migrations (`migration()`)
 
@@ -200,10 +186,10 @@ Global flags: `--json`, `--dir <path>`, `--db <url>`, `--allow-checksum-drift`. 
 Secure replay of client-sent `QueryStep[]` arrays:
 
 1. **Scope applied first** (non-negotiable, never overridable).
-2. **Only whitelisted methods** replayed (`SAFE_CLIENT_METHODS`): `select`, `search`, `where`, `andWhere`, `orWhere`, `whereIn`, `whereNot`, `whereNotIn`, `whereNull`, `whereNotNull`, `whereBetween`, `orderBy`, `limit`, `offset`, `clearLimit`. (No `whereRaw`, no joins from the client.)
+2. **Only whitelisted methods** replayed: `select`, `search`, `where`, `andWhere`, `orWhere`, `whereIn`, `whereNot`, `whereNotIn`, `whereNull`, `whereNotNull`, `whereBetween`, `orderBy`, `limit`, `offset`, `clearLimit`. (No `whereRaw`, no joins from the client.)
 3. **Column names validated** against the model schema (plus `id`/`createdAt`/`updatedAt`); invalid references throw (fail loud in dev).
-4. **Operators whitelisted** (`SAFE_OPERATORS`): `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `like`, `ilike`, `not like`, `not ilike`, `in`, `not in`, `is`, `is not`, `@>` (JSONB containment).
-5. **Limit handling**: a **default limit of 25** (`DEFAULT_LIMIT`) is injected only when the client sends no `.limit()`. There is **NO upper clamp** on explicit client limits — the scope is the security boundary. `.clearLimit()` opts out of the default and caps at a **10,000** safety net. An explicit `.limit(n)` is coerced to a positive integer (falls back to 25 on parse failure).
+4. **Operators whitelisted**: `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `like`, `ilike`, `not like`, `not ilike`, `in`, `not in`, `is`, `is not`, `@>` (JSONB containment).
+5. **Limit handling**: a **default limit of 25** is injected only when the client sends no `.limit()`. An explicit limit goes up to `maxClientQueryLimit`, 10,000 by default, which is also what `.clearLimit()` means for a client.
 6. Nested builder callbacks supported via `{ __nested: QueryStep[] }`.
 7. `whereIn` on a `json` column is rewritten to JSONB "array contains any of" (`@>`) SQL, so `Model.whereIn("tags", [tagId])` Just Works on array columns.
 
@@ -230,17 +216,19 @@ Any model with a `static scope` gets REST endpoints automatically (per scope key
 | `DELETE` | `/v1/{pluralize(type)}/:id`        | `delete`         | Delete                                 |
 | `PATCH`  | `/v1/{pluralize(type)}/:id`        | `patch` ?? `update` | Atomic JSON Patch                   |
 
-**Pluralization is real.** Routes, table names, and the list-response collection key are all derived via `pluralize(static type)` on both the backend (`adapters/routes.ts`, `adapters/model.ts`) and the SDK (`client.ts`). So `category → categories`, `person → people`, and a type already ending in `s` is not double-pluralized. The old naive `type + "s"` (and the backend/SDK split-brain it caused) is gone; there's a regression test at `model/src/__tests__/collection-name.test.ts`.
+`pluralize(static type)` names the route, the table and the list key, on the server and in the SDK:
+`category` → `categories`, `person` → `people`.
 
 ### Route-priority shadowing (gotcha)
 
-Auto-CRUD routes register at **priority 200** (`AUTO_CRUD_PRIORITY`); user routes default to **100**. Lower sorts first in `getRoutes()`, so an explicit literal route like `route.get("/v1/sources/providers", ...)` always wins over the generated `GET /v1/sources/:id`. Without the gap, `providers` would be treated as a `Source` id lookup and 404 as `"source not found"` at boot (auto-CRUD registers at step 16, before controllers at step 17). Set a priority outside `[0, 199]` to opt out of the default ordering.
+Auto-CRUD routes have priority 200 and your own have 100; the lower one is asked first. So
+`route.get("/v1/sources/providers", …)` wins over the generated `GET /v1/sources/:id`.
 
 ### Field protection on writes (gotcha)
 
-- **System fields** `id`, `createdAt`, `updatedAt`, `type` plus the model's `static readonlyFields` are stripped from POST/PUT bodies before mass-assignment (`stripReadonly`).
+- **System fields** `id`, `createdAt`, `updatedAt`, `type` plus the model's `static readonlyFields` are stripped from POST/PUT bodies.
 - **PATCH** rejects the whole batch with **403** if any op's top-level column (first path segment) is system/readonly — fail loud rather than silently drop ops.
-- **Scope-create overrides merge last** (`{ ...strippedBody, ...scopeData }`), so a request body can't override ownership fields the scope injects (e.g. `user: ctx.user.id`).
+- **Scope-create overrides merge last**, so a request body can't override ownership fields the scope injects (e.g. `user: ctx.user.id`).
 - Writes load full records. The default `sanitize()` applies `privateFields` and `publicJson` to each response.
 - `:id` lookups fall back to the `tmp` column (optimistic-create reconciliation), with the scope predicate applied to both lookups so `tmp` can't bypass access control.
 
@@ -337,24 +325,6 @@ route.on("chat:message", requireSocketAuth, async (ctx) => {
 
 Registered once per connection. `requireSocketAuth` is the socket equivalent of an auth gate. Middleware chains run via `runSocketChain` (call `next()` to proceed).
 
-### Controller Class (marker only)
-
-```typescript
-import { Controller } from "@parcae/backend";
-
-// Controller is an EMPTY auto-discovery marker base class. It has NO
-// routes()/this.get/this.post methods. Register routes via module-level
-// route.* (or @route.* decorators that call the same functions).
-export class StatsController extends Controller {
-  @route.get("/v1/stats")
-  async getStats(req, res) {
-    ok(res, { count: await Post.count() });
-  }
-}
-```
-
-`Controller` (route.ts) is an empty base class — extending it does nothing by itself. The old `routes() { this.get(...) }` pattern is fictional and throws `this.get is not a function`. Routes are registered at module load via module-level `route.*` (the `@route.*` decorator form internally calls the same functions).
-
 ### Response Helpers
 
 ```typescript
@@ -376,7 +346,7 @@ Model lifecycle hooks with a global registry. Gated by `RUN_HOOKS` (files still 
 import { hook } from "@parcae/backend";
 
 hook.after(Post, "save", async ({ model, lock, enqueue, user }) => {
-  const unlock = await lock(`index:${model.id}`);   // ttl defaults to 120000ms
+  const unlock = await lock(`index:${model.id}`);   // held for 120000 ms at most
   try {
     await enqueue("post:index", { postId: model.id });
   } finally {
@@ -405,7 +375,7 @@ hook.after(ModelClass, action, handler, options?)
 
 | Param              | Values                                                  |
 | ------------------ | ------------------------------------------------------- |
-| `action`           | `"save"`, `"create"`, `"update"`, `"patch"`, `"remove"` |
+| `action`           | `"save"`, `"create"`, `"patch"`, `"remove"`             |
 | `options.async`    | `true` = fire-and-forget (non-blocking)                 |
 | `options.priority` | Lower runs first (default 100)                          |
 
@@ -418,15 +388,13 @@ for JSON-patch updates, `remove` for deletes.
 **The first save IS a create**: registrations for `save` automatically
 alias `create`, so a save hook fires on every write of the row — new or
 existing. Register `create` when you want creation-only behavior.
-(Without the alias, create-only flows — likes, follows, any toggle row —
-would silently bypass every save hook, validation included.)
 
 ### Hook Context
 
 ```typescript
 {
   model,        // The model instance being acted upon
-  action,       // The HookAction that triggered ("save" | "create" | "update" | "patch" | "remove")
+  action,       // The HookAction that triggered ("save" | "create" | "patch" | "remove")
   data?,        // Raw request data (when applicable)
   user?,        // Authenticated user { id, ... } | null (from request AsyncLocalStorage)
   lock(key, ttl?),             // Distributed lock; ttl default 120000ms; returns async unlock()
@@ -470,8 +438,7 @@ job("dialogue:audio", handler, { concurrency: 24 });
 - Registration is **idempotent on `name`** — re-registering the same name (e.g. when a file is both side-effect-imported and directly scanned) replaces the prior entry, so you don't get duplicate workers.
 - Per-job concurrency comes from `{ concurrency }`; total in-flight work across opted-in jobs is the **sum** of their concurrencies.
 - `RUN_JOBS=a,b,c` subscribes only to those names; unknown names in the list log a warning at startup.
-- After the per-name routing cutover, nothing routes to the bare `JOB_QUEUE_NAME` queue — drain any legacy items before upgrading across that boundary.
-- `JobContext` is `{ data, bullJob?, attempt? }`.
+- `JobContext` is `{ data, bullJob?, attempt?, signal? }`. `signal` aborts when BullMQ cancels the job.
 
 ### Standalone Enqueue
 
@@ -514,7 +481,9 @@ cron(name, pattern, handler, options?): CronEntry
 - `options.overlap` (default `false`) — when false, a slow tick won't stack (croner `protect`).
 - `options.timezone` — IANA zone; defaults to the process timezone (usually UTC).
 
-**Cross-process dedup**: croner fires on every process with `RUN_CRONS` enabled. Before invoking the handler, each contender attempts a non-blocking `pubsub.tryLock("cron:tick:<name>:<fireMs>", ttl)` (Redis `SET NX EX`); exactly one wins per tick, the rest silently skip. If `tryLock` errors it fires anyway (duplicate execution possible, logged). Handler errors are caught and logged so the schedule keeps firing.
+Every process with `RUN_CRONS` keeps the schedule, and the first to claim a scheduled time in Redis runs
+it, however late the others fire. `fireDate` is that scheduled time. When Redis cannot answer, the handler
+runs anyway, perhaps more than once. An error is logged and the schedule goes on.
 
 ## Cross-Model Search
 
@@ -552,11 +521,15 @@ Environment variables validated at startup via Zod (`configSchema`):
 | `RUN_JOBS`          | No          | `false`        | Start BullMQ workers: `true` / `false` / `"name1,name2"`          |
 | `RUN_CRONS`         | No          | follows `RUN_JOBS` | Schedule crons: `true` / `false` / `"name1,name2"`           |
 | `JOB_QUEUE_NAME`    | No          | `parcae`       | Base name for per-job BullMQ queues                               |
-| `SERVER`            | No          | —              | **@deprecated** — use `RUN_SERVER` (RUN_SERVER wins)              |
-| `DAEMON`            | No          | —              | **@deprecated** — use `RUN_HOOKS`/`RUN_JOBS` (those win)          |
 | `TRUSTED_ORIGINS`   | No          | —              | Comma-separated CORS origins                                      |
 | `BACKEND_URL`       | No          | —              | For auth callbacks                                                |
 | `FRONTEND_URL`      | No          | —              | Frontend URL                                                      |
+| `DATABASE_LISTEN_URL` | No        | derived        | The direct endpoint for `LISTEN`, when the pooled URL does not lead to it |
+| `DB_POOL_MAX`       | No          | `25`           | The most connections each Postgres pool opens                     |
+| `PARCAE_MAX_SUBSCRIPTIONS_PER_SOCKET` | No | `500`  | How many live queries one socket may hold                         |
+| `PARCAE_REEVAL_CONCURRENCY` | No  | `8`            | How many live-query refreshes read the database at once           |
+| `PARCAE_MAX_RESYNC_QUERIES` | No  | `100`          | How many queries one reconnect may ask for                        |
+| `PARCAE_RESYNC_CONCURRENCY` | No  | `8`            | How many of those run at once                                     |
 
 Read directly from `process.env` (not part of the Zod schema):
 
@@ -566,7 +539,5 @@ Read directly from `process.env` (not part of the Zod schema):
 | `PARCAE_ALLOW_CHECKSUM_DRIFT`       | —       | `"true"` to bypass migration checksum-drift errors                |
 | `PARCAE_DROP_OBSOLETE_COLUMNS`      | —       | `"true"` to drop columns no longer declared on a model           |
 | `PARCAE_DURATIONS`                  | —       | File path. When set, each route call and job delivery appends one JSON line (`kind`, `name`, `startedAt`, `durationMs`, `status`; jobs add `attempt`, `enqueuedAt`) |
-| `PARCAE_MAX_SUBSCRIPTIONS_PER_SOCKET` | `500` | Per-socket subscription cap                                       |
-| `PARCAE_REEVAL_CONCURRENCY`         | —       | Subscription re-eval concurrency override                          |
 </content>
 </invoke>

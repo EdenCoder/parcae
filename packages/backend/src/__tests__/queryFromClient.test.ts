@@ -72,8 +72,8 @@ describe("BackendAdapter.queryFromClient", () => {
         method: "orderBy",
         args: ["createdAt", "desc"],
       });
-      expect(calls[3]).toEqual({ method: "limit", args: [10] });
-      expect(calls[4]).toEqual({ method: "offset", args: [20] });
+      expect(calls[3]).toEqual({ method: "offset", args: [20] });
+      expect(calls[4]).toEqual({ method: "limit", args: [10] });
     });
 
     it("should replay select with valid columns", () => {
@@ -83,10 +83,7 @@ describe("BackendAdapter.queryFromClient", () => {
 
       adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps);
 
-      expect(calls[1]).toEqual({
-        method: "select",
-        args: ["id", "name", "status"],
-      });
+      expect(calls).toContainEqual({ method: "select", args: ["id", "name", "status"] });
     });
 
     it("should replay 3-arg where with operator", () => {
@@ -387,21 +384,7 @@ describe("BackendAdapter.queryFromClient", () => {
         },
       ];
 
-      // queryFromClient creates the callback, validation happens when invoked
-      adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps);
-
-      const nestedCall = calls[1]!;
-      const mockBuilder: any = new Proxy(
-        {},
-        {
-          get:
-            (_t, _method: string) =>
-            (..._args: any[]) =>
-              mockBuilder,
-        },
-      );
-
-      expect(() => nestedCall.args[0](mockBuilder)).toThrow(
+      expect(() => adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps)).toThrow(
         'Invalid column "secretField"',
       );
     });
@@ -453,33 +436,6 @@ describe("BackendAdapter.queryFromClient", () => {
       expect(() =>
         adapter.queryFromClient(ProjectModel, { userId: "u1" }, undefined),
       ).not.toThrow();
-    });
-
-    it("should handle JSON string rawSteps", () => {
-      const steps: QueryStep[] = [
-        { method: "where", args: [{ status: "active" }] },
-      ];
-
-      adapter.queryFromClient(
-        ProjectModel,
-        { userId: "u1" },
-        JSON.stringify(steps),
-      );
-
-      expect(calls[1]).toEqual({
-        method: "where",
-        args: [{ status: "active" }],
-      });
-    });
-
-    it("should throw on malformed JSON string", () => {
-      expect(() =>
-        adapter.queryFromClient(
-          ProjectModel,
-          { userId: "u1" },
-          "not-valid-json",
-        ),
-      ).toThrow("malformed JSON");
     });
 
     it("should handle empty array", () => {
@@ -813,20 +769,7 @@ describe("BackendAdapter.queryFromClient", () => {
         },
       ];
 
-      adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps);
-
-      const nestedCall = calls[1]!;
-      const mockBuilder: any = new Proxy(
-        {},
-        {
-          get:
-            (_t: any, _method: string) =>
-            (..._args: any[]) =>
-              mockBuilder,
-        },
-      );
-
-      expect(() => nestedCall.args[0](mockBuilder)).toThrow(
+      expect(() => adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps)).toThrow(
         'Invalid column "password"',
       );
     });
@@ -845,20 +788,9 @@ describe("BackendAdapter.queryFromClient", () => {
         },
       ];
 
-      adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps);
-
-      const nestedCall = calls[1]!;
-      const mockBuilder: any = new Proxy(
-        {},
-        {
-          get:
-            (_t: any, _method: string) =>
-            (..._args: any[]) =>
-              mockBuilder,
-        },
+      expect(() => adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps)).toThrow(
+        "Invalid operator",
       );
-
-      expect(() => nestedCall.args[0](mockBuilder)).toThrow("Invalid operator");
     });
 
     it("should block deeply nested injection (nested within nested)", () => {
@@ -1017,11 +949,7 @@ describe("BackendAdapter.queryFromClient", () => {
 
       adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps);
 
-      const limitCalls = calls.filter((c) => c.method === "limit");
-      // clearLimit sets the ceiling, then explicit limit sets 500
-      expect(limitCalls).toHaveLength(2);
-      expect(limitCalls[0]!.args[0]).toBe(10_000);
-      expect(limitCalls[1]!.args[0]).toBe(500);
+      expect(calls.filter((c) => c.method === "limit")).toEqual([{ method: "limit", args: [500] }]);
     });
 
     it("should clamp a limit that follows clearLimit (the cap-escape shape)", () => {
@@ -1144,31 +1072,6 @@ describe("BackendAdapter.queryFromClient", () => {
   });
 
   describe("adversarial: malformed step payloads", () => {
-    it("should handle step with missing args", () => {
-      const steps = [{ method: "where" }] as any;
-
-      expect(() =>
-        adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps),
-      ).not.toThrow();
-    });
-
-    it("should handle step with null args", () => {
-      const steps: QueryStep[] = [{ method: "where", args: null as any }];
-
-      expect(() =>
-        adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps),
-      ).not.toThrow();
-    });
-
-    it("should handle step with non-array args", () => {
-      const steps = [{ method: "limit", args: "50" }] as any;
-
-      // Non-array args → spread will fail, but we guard with ?? []
-      expect(() =>
-        adapter.queryFromClient(ProjectModel, { userId: "u1" }, steps),
-      ).not.toThrow();
-    });
-
     it("should handle __nested with non-array value", () => {
       const steps: QueryStep[] = [
         {

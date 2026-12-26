@@ -43,7 +43,7 @@ import {
   parseExpandSpecs,
   validateExpandSpecs,
 } from "../services/hydrate-expansions";
-import { QuerySubscriptionManager } from "../services/subscriptions";
+import { createTestManager, type TestManager } from "./subscription-test";
 import {
   createPostgresTestDatabase,
   describePostgres,
@@ -232,7 +232,7 @@ describePostgres("expand — subscription manager integration", () => {
   let db: Knex;
   let database: PostgresTestDatabase;
   let adapter: BackendAdapter;
-  let manager: QuerySubscriptionManager;
+  let manager: TestManager;
   let emitted: Array<{ socketId: string; event: string; data: any }>;
 
   beforeEach(async () => {
@@ -240,12 +240,12 @@ describePostgres("expand — subscription manager integration", () => {
     db = database.db;
     adapter = await makeAdapter(db);
     emitted = [];
-    manager = new QuerySubscriptionManager(
+    manager = createTestManager(
       (socketId, event, data) => emitted.push({ socketId, event, data }),
       // Drop the coalesce windows so onModelChange → reeval fires
       // immediately for assertion purposes (same trick the existing
       // subscriptions.test.ts uses).
-      { debounceMs: 0, maxWaitMs: 0 },
+      { debounceMs: 0, maxWaitMs: 0, adapter },
     );
   });
 

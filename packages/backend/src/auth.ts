@@ -33,17 +33,13 @@ export interface AuthAdapter {
   close?(): Promise<void> | void;
 
   /**
-   * Resolve an HTTP request to an authenticated session.
-   * Returns null if the request is unauthenticated.
-   *
-   * The returned session is set on `req.session` for route handlers and scopes.
+   * The session of an HTTP request, set on `req.session`: null when nobody is
+   * signed in. Throw when the provider cannot tell, for example with its
+   * database down; the request then fails instead of running signed out.
    */
   resolveRequest(req: any): Promise<AuthSession | null>;
 
-  /**
-   * Resolve a bearer token to an authenticated session.
-   * Used for Socket.IO authentication via the `authenticate` event.
-   */
+  /** The same for the token of a socket's `hello`. A throw ends the connection, and the client tries again. */
   resolveToken(token: string): Promise<AuthSession | null>;
 
   /**

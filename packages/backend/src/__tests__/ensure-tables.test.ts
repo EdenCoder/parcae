@@ -203,6 +203,17 @@ describePostgres("BackendAdapter.ensureAllTables — obsolete columns", () => {
     expect(await db.schema.hasColumn("posts", "title")).toBe(true);
   });
 
+  it("refuses a JSON field whose column holds text", async () => {
+    await db.schema.createTable("posts", (t) => {
+      t.string("id").primary();
+      t.text("tags");
+    });
+    const adapter = await makeAdapter(db);
+    await expect(adapter.ensureAllTables([makeModel("post", { tags: "json" })])).rejects.toThrow(
+      "posts keeps JSON field(s) tags in text column(s)",
+    );
+  });
+
   it("logs a warning about obsolete columns at INFO level so operators can detect drift", async () => {
     await db.schema.createTable("posts", (t) => {
       t.string("id").primary();

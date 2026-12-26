@@ -24,7 +24,6 @@ function prepare(steps: unknown) {
     ModelClass: ListModel,
     scopeResult: { user: "u1" },
     rawSteps: steps,
-    modelByType: new Map([["list", ListModel]]),
     adapter,
   });
   return calls;

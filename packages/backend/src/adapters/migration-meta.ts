@@ -311,42 +311,10 @@ export function classifyStatement(sql: string): StatementKind {
   return "write";
 }
 
-/**
- * Pluck a row count from a Knex `query-response` event payload.
- *
- * Shapes we need to handle:
- *
- *   pg DML           — response `{ rowCount: N, rows, command }` (via obj.response)
- *   pg post-process  — same as above
- *   SELECT           — response is an array of rows OR plain rows
- *
- * Rather than probe all those variants from a single arg, we accept both the
- * post-processed response AND the raw `obj.response` (set by the dialect's
-   * `_query` before `processResponse`). The raw response is consistent enough
-   * to extract a row count reliably; the post-processed value is a fallback.
- *
- * Returns `null` when the count can't be determined — which the caller must
- * distinguish from `0` ("DDL or unknown, don't sum").
- */
-export function extractRowCount(
-  postProcessed: unknown,
-  raw?: unknown,
-  _sql?: string,
-): number | null {
-  // Try the raw driver response first — it's the most consistent source.
-  const fromRaw = readRowCount(raw);
-  if (fromRaw !== null) return fromRaw;
-  return readRowCount(postProcessed);
-}
-
-function readRowCount(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value !== "object") return null;
-  const r = value as {
-    rowCount?: number | null;
-  };
-  if (typeof r.rowCount === "number") return r.rowCount;
-  return null;
+/** The rows a statement changed: null when Postgres does not say, as for DDL. */
+export function rowCountOf(response: unknown): number | null {
+  const count = (response as { rowCount?: unknown } | null | undefined)?.rowCount;
+  return typeof count === "number" ? count : null;
 }
 
 /**

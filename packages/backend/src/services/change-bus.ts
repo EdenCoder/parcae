@@ -1,11 +1,6 @@
 /**
- * Postgres-native model change bus.
- *
- * Row triggers publish compact notifications after commit. Every API process
- * owns one dedicated LISTEN connection and dispatches those changes to its
- * local subscription manager. Postgres is therefore both the write source and
- * the cross-process fan-out; Redis and adapter-side duplicate events are not
- * involved.
+ * Hears every committed row change from Postgres. Row triggers send a NOTIFY, and each API process
+ * holds one LISTEN connection, so Postgres is also what reaches the other processes.
  */
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
@@ -24,14 +19,8 @@ const DELIVERY_PROBE_TIMEOUT = 5_000;
 const PROBE_KEY = '__parcaeProbe';
 
 /**
- * A connection pooler in transaction mode accepts LISTEN, reports success,
- * and then hands the server connection back to the pool, so the session that
- * holds the subscription is not the session any later NOTIFY reaches. Nothing
- * errors: the trigger fires, the notification is delivered to nobody, and
- * every realtime surface goes quiet while looking healthy. Neon publishes a
- * direct endpoint alongside the pooled one under the same host with the
- * `-pooler` suffix removed, so a deployment that only knows its pooled URL
- * can still reach a session that keeps a LISTEN.
+ * A pooler in transaction mode accepts LISTEN and gives the connection back, so no NOTIFY arrives
+ * and nothing fails. Neon has a direct endpoint beside the pooled one: the same host without `-pooler`.
  */
 export function directEndpointFor(url: string): string | null {
   let parsed: URL;
@@ -57,11 +46,7 @@ export type ChangeListener = (change: Change) => void;
 
 interface ChangeBusOptions {
   url: string;
-  /**
-   * Connection to hold the LISTEN on, when it differs from `url`. Defaults
-   * to `url` with any pooler suffix removed, because `url` is the one every
-   * deployment already sets and a pooled one cannot carry a subscription.
-   */
+  /** Where to LISTEN. Default: `url`, on its direct endpoint. */
   listenUrl?: string;
   initialReconnectDelay?: number;
   maxReconnectDelay?: number;
@@ -242,21 +227,8 @@ export class ChangeBus {
   }
 
   /**
-   * Prove this connection can actually receive what a row trigger sends.
-   *
-   * The notification is issued from a SECOND connection on purpose. A
-   * transaction-mode pooler will happily deliver a notification a session
-   * sends to itself in the same breath, because the server connection has
-   * not been recycled yet — so a same-connection probe passes against a
-   * pooled endpoint and proves nothing. Verified against Freia production:
-   * self-notify was delivered on both the pooled and direct endpoints,
-   * cross-connection was delivered only on the direct one. A trigger always
-   * fires on some other connection, so that is the shape worth testing.
-   *
-   * A LISTEN that reports success but delivers nothing is silent by
-   * construction: every consumer reads a healthy log line and gets no
-   * events. Failing the connection sends it down the reconnect path, where
-   * the error is logged on every attempt rather than once at startup.
+   * Proves that a NOTIFY arrives here. It comes from a second connection, as a trigger's does: a
+   * pooler delivers what a session sends to itself, and that proves nothing.
    */
   private async _assertDelivery(): Promise<void> {
     const nonce = randomUUID();

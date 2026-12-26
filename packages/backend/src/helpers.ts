@@ -66,6 +66,17 @@ export function error(res: any, status: number, message: string): void {
 }
 
 /**
+ * Answers a throw. Only a ClientError tells the client why. A 4xx from
+ * body-parser keeps its status, so no client retries a body it cannot read.
+ */
+export function respondWithError(res: any, err: unknown): void {
+  if (err instanceof ClientError) return error(res, err.status, err.message);
+  const status = Number((err as { status?: unknown } | null)?.status);
+  if (status >= 400 && status < 500) return error(res, status, "Bad request");
+  error(res, 500, "An error occurred while processing your request");
+}
+
+/**
  * 401 Unauthorized shorthand.
  */
 export function unauthorized(res: any): void {

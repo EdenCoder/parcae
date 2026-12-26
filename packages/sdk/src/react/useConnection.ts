@@ -1,16 +1,8 @@
 "use client";
 
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
+import type { ConnectionStatus } from "../connection-machine";
 import { useParcae } from "./context";
-import type {
-  ConnectionMachine,
-  ConnectionState,
-  ConnectionStatus,
-} from "../connection-machine";
-
-function read(machine: ConnectionMachine): ConnectionState {
-  return { ...machine.state };
-}
 
 export interface UseConnectionResult {
   status: ConnectionStatus;
@@ -19,41 +11,10 @@ export interface UseConnectionResult {
   lastConnectedAt: number | null;
 }
 
-/**
- * Subscribe to the transport's connection state — *is the wire up*.
- * Re-renders on socket lifecycle transitions only; session changes
- * do NOT trigger a re-render.
- */
+/** Whether the wire is up. A sign-in does not render the component again. */
 export function useConnection(): UseConnectionResult {
-  const client = useParcae();
-  const machine = client.connection;
-
-  const ref = useRef<ConnectionState>(read(machine));
-
-  const subscribe = useCallback(
-    (onChange: () => void) =>
-      machine.subscribe(() => {
-        ref.current = read(machine);
-        onChange();
-      }),
-    [machine],
-  );
-
-  const getSnapshot = useCallback(() => {
-    if (
-      ref.current.version !== machine.state.version ||
-      ref.current.status !== machine.state.status
-    ) {
-      ref.current = read(machine);
-    }
-    return ref.current;
-  }, [machine]);
-
-  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  return {
-    status: snap.status,
-    isConnected: snap.status === "connected",
-    lastError: snap.lastError,
-    lastConnectedAt: snap.lastConnectedAt,
-  };
+  const { connection } = useParcae();
+  const read = () => connection.state;
+  const { status, lastError, lastConnectedAt } = useSyncExternalStore(connection.subscribe, read, read);
+  return { status, isConnected: status === "connected", lastError, lastConnectedAt };
 }

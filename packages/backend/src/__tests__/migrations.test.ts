@@ -74,20 +74,6 @@ describe("migration() registration", () => {
     migration("001-dup", async () => {});
     expect(() => migration("001-dup", async () => {})).toThrow(/duplicate/);
   });
-
-  it("rejects non-function handlers", () => {
-    // @ts-expect-error — deliberately wrong
-    expect(() => migration("001-bad", "not a function")).toThrow(
-      /handler must be a function/,
-    );
-  });
-
-  it("rejects non-function down()", () => {
-    expect(() =>
-      // @ts-expect-error — deliberately wrong
-      migration("001-bad", { down: "nope" }, async () => {}),
-    ).toThrow(/down must be a function/);
-  });
 });
 
 describe("ParcaeMigrationSource", () => {
@@ -318,22 +304,6 @@ describePostgres("runMigrations", () => {
     ).rejects.toThrow();
 
     expect(laterCalls).not.toHaveBeenCalled();
-  });
-
-  it("detects duplicate names defensively even if registry was bypassed", async () => {
-    const mk = (): MigrationEntry => ({
-      name: "dup",
-      up: async () => {},
-      down: null,
-      transaction: true,
-      description: null,
-      ticket: null,
-      path: null,
-    });
-    const entries: MigrationEntry[] = [mk(), mk()];
-    await expect(
-      runMigrations({ db, entries, engine: "postgres" }),
-    ).rejects.toThrow(/duplicate/);
   });
 
   it("records effect: read-only migration writes writes=0, rowsAffected=0", async () => {

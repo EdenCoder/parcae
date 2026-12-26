@@ -30,9 +30,9 @@ export type {
 export {
   ops,
   patched,
-  dedupOps,
   diff,
   same,
+  firstMissingParent,
   isArrayIndexSegment,
   encodePointerSegment,
   pointerSegments,

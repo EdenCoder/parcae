@@ -41,8 +41,9 @@ destroying the Knex pools. Startup failures use the same teardown path.
 
 1. HTTP: `resolveRequest(req)` reads `Authorization: Bearer <token>`.
 2. Socket: `resolveToken(token)` is called on the socket `"hello"` handshake.
-3. Both return an `AuthSession` (always `{ user }` in the shipped adapters) or
-   `null` for anonymous.
+3. Both return an `AuthSession`, or `null` when nobody is signed in. When the adapter
+   **cannot tell**, because its database or provider failed, it throws: HTTP answers 500 and a
+   socket disconnects and tries again. Never turn such a failure into `null`, which signs people out.
 
 ---
 
@@ -132,7 +133,7 @@ before booting an app with Better Auth.
 Both `resolveRequest` and `resolveToken` call Better Auth's
 `auth.api.getSession`. `resolveRequest` forwards the incoming request headers;
 `resolveToken` builds an `Authorization: Bearer <token>` header. Each returns
-`{ user: session.user }` or `null` (errors are swallowed and become `null`).
+`{ user: session.user }`, or `null` when Better Auth refuses the token. A database error throws.
 
 ### User Model Convention
 
@@ -170,40 +171,15 @@ const auth = betterAuth({ baseUrl: process.env.NEXT_PUBLIC_API_URL });
 </ParcaeProvider>;
 ```
 
-`betterAuth(opts)` returns an `AuthClientAdapter`
-(`{ init(baseUrl), getToken(), onChange(cb) }`). It wraps `createAuthClient`
-from `better-auth/react`. `BetterAuthOptions`:
+- **`baseUrl?`**: the API. The first session read then starts when the module loads. Without it the
+  read waits for `ParcaeProvider`.
+- **`client?`**: the app's own `createAuthClient()`. Pass it when the app signs people in or out
+  itself: each client has its own `session` atom, and the adapter hears only the one it watches.
 
-- **`baseUrl?`** — when provided, the adapter calls `init()` and fires the first
-  `getSession()` eagerly at module evaluation (before the Provider's effect
-  runs). The pending promise is cached and consumed by the first `getToken()`,
-  saving a round trip. Omit it to defer until `ParcaeProvider` calls `init()`.
-- **`client?`** — a pre-constructed `createAuthClient()` instance to **share**.
-
-`getToken()` resolves the (primed or fresh) session and returns
-`session.data.session.token ?? null`. The primed promise is one-shot — later
-calls re-fetch, covering token rotation.
-
-#### Shared-client footgun
-
-Every `createAuthClient()` call creates its **own** `$sessionSignal` nanostore
-atom. If your sign-in/sign-out UI uses its own `createAuthClient()` and you let
-the adapter build a *different* client, the adapter listens on the wrong atom and
-never sees sign-out — Parcae's session machine stays stuck. If your app already
-holds a singleton auth client, pass it via `client` so the adapter shares it.
-When `client` is set, `baseUrl` is ignored.
-
-#### Reactivity (`onChange`)
-
-`onChange` reacts to **in-tab** auth mutations by subscribing to better-auth's
-`$sessionSignal` atom via nanostores' `listen()` (which fires only on
-subsequent changes, not on attach). Better Auth bumps that atom after
-auth-mutating requests (sign-in/up, sign-out, revoke-session(s), update-user,
-update-session, verify-email, change-email, delete-user). A `visibilitychange`
-listener is a secondary **cross-tab / external** fallback (another tab signed
-out, or the server revoked the cookie). On each trigger it re-reads the session
-and only invokes the callback when the token actually changed; transient endpoint
-failures are ignored (not treated as sign-out).
+The adapter watches that atom, which Better Auth reads again after each call that changes the
+session, on focus, back online, and when another tab says so. `onChange` runs only when the token
+changed. When the first read fails, `getToken()` reads once more and then throws, so a server that
+restarts signs nobody out.
 
 ---
 
@@ -300,11 +276,15 @@ Bridges Clerk's `getToken()` into Parcae's `AuthClientAdapter`. Works with
 ```tsx
 import { createClerkAuthAdapter } from "@parcae/auth-clerk/client";
 import { ParcaeProvider } from "@parcae/sdk/react";
-import { useAuth } from "@clerk/clerk-react";
+import { useAuth, useClerk } from "@clerk/clerk-react";
 
 function App() {
   const { getToken } = useAuth();
-  const auth = useMemo(() => createClerkAuthAdapter(getToken), [getToken]);
+  const clerk = useClerk();
+  const auth = useMemo(
+    () => createClerkAuthAdapter(getToken, { subscribe: (changed) => clerk.addListener(changed) }),
+    [getToken, clerk],
+  );
 
   return (
     <ParcaeProvider url="..." auth={auth}>
@@ -314,11 +294,6 @@ function App() {
 }
 ```
 
-- `createClerkAuthAdapter(getToken, options?)` — `options.organizationId`
-  (`string | null`) scopes the issued tokens; it is passed to Clerk's `getToken`.
-  `init()` is a no-op (Clerk manages sessions externally). `getToken()` returns
-  the token or `null` (errors become `null`). `onChange(cb)` registers a listener
-  and returns an unsubscribe.
-- `notifyClerkTokenChange(adapter, token)` — fires all of an adapter's
-  `onChange` subscribers. Use it to propagate a Clerk sign-out or token refresh
-  that happens outside React so Parcae's session machine updates.
+- `createClerkAuthAdapter(getToken, { subscribe, organizationId?, onError? })`. `subscribe` is Clerk's
+  `addListener`, and `onChange` reads the token again each time it fires. `organizationId` scopes the
+  token. A token that cannot be read throws from `getToken()` and goes to `onError` from `onChange`.

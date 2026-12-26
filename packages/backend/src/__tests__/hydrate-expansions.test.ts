@@ -13,7 +13,6 @@
  *   - Nested expand (`"a.b.c"`) → 400.
  *   - Unknown ref / non-ref field → 400.
  *   - Unknown projected target field → 400 (when target schema known).
- *   - `hashKey` is stable + order-independent + projection-aware.
  *   - `hydrateExpansions` preserves `$<ref>` and replaces `<ref>`
  *     with the embedded shape, batched through RefLoader.
  */
@@ -23,7 +22,6 @@ import { Model, type Ref } from "@parcae/model";
 import { ClientError } from "../helpers";
 import { RefLoader } from "../services/ref-loader";
 import {
-  expandHashKey,
   hydrateExpansions,
   parseExpandSpecs,
   projectForWire,
@@ -101,51 +99,33 @@ describe("parseExpandSpecs", () => {
   it("parses a bare ref as whole-row", () => {
     const out = parseExpandSpecs(["file"]);
     expect(out.size).toBe(1);
-    expect(out.get("file")).toEqual({ whole: true, fields: new Set() });
+    expect(out.get("file")).toBeNull();
   });
 
   it("parses a dotted spec as a single-field projection", () => {
     const out = parseExpandSpecs(["file.url"]);
-    expect(out.get("file")).toEqual({
-      whole: false,
-      fields: new Set(["url"]),
-    });
+    expect(out.get("file")).toEqual(new Set(["url"]));
   });
 
   it("accumulates multiple per-field projections on the same ref", () => {
     const out = parseExpandSpecs(["file.url", "file.mime"]);
-    expect(out.get("file")).toEqual({
-      whole: false,
-      fields: new Set(["url", "mime"]),
-    });
+    expect(out.get("file")).toEqual(new Set(["url", "mime"]));
   });
 
   it("treats bare ref as winning over per-field projections (order-insensitive)", () => {
-    expect(parseExpandSpecs(["file", "file.url"]).get("file")).toEqual({
-      whole: true,
-      fields: new Set(),
-    });
-    expect(parseExpandSpecs(["file.url", "file"]).get("file")).toEqual({
-      whole: true,
-      fields: new Set(),
-    });
+    expect(parseExpandSpecs(["file", "file.url"]).get("file")).toBeNull();
+    expect(parseExpandSpecs(["file.url", "file"]).get("file")).toBeNull();
   });
 
   it("accepts comma-separated tokens inside a single arg", () => {
-    expect(parseExpandSpecs(["file.url, file.mime"]).get("file")).toEqual({
-      whole: false,
-      fields: new Set(["url", "mime"]),
-    });
+    expect(parseExpandSpecs(["file.url, file.mime"]).get("file")).toEqual(new Set(["url", "mime"]));
   });
 
   it("trims whitespace around tokens and inner segments", () => {
-    expect(parseExpandSpecs(["  file . url "]).get("file")).toEqual({
-      whole: false,
-      fields: new Set(["url"]),
-    });
+    expect(parseExpandSpecs(["  file . url "]).get("file")).toEqual(new Set(["url"]));
   });
 
-  it("rejects nested expand (`a.b.c`) — one hop only in v1", () => {
+  it("rejects nested expand (`a.b.c`) — one hop only", () => {
     expect(() => parseExpandSpecs(["project.user.email"])).toThrow(
       ClientError,
     );
@@ -169,7 +149,6 @@ describe("validateExpandSpecs", () => {
     expect(resolved).toHaveLength(1);
     expect(resolved[0]!.refField).toBe("file");
     expect(resolved[0]!.targetType).toBe("file");
-    expect(resolved[0]!.targetClass).toBe(FileModel);
     expect(resolved[0]!.projection).toBeNull();
   });
 
@@ -226,38 +205,6 @@ describe("validateExpandSpecs", () => {
   });
 });
 
-// ─── expandHashKey ───────────────────────────────────────────────────────────
-
-describe("expandHashKey", () => {
-  it("is empty string for no specs", () => {
-    expect(expandHashKey(new Map())).toBe("");
-  });
-
-  it("is order-independent across ref fields", () => {
-    const a = parseExpandSpecs(["file", "owner"]);
-    const b = parseExpandSpecs(["owner", "file"]);
-    expect(expandHashKey(a)).toBe(expandHashKey(b));
-  });
-
-  it("is order-independent across per-field projections on the same ref", () => {
-    const a = parseExpandSpecs(["file.url", "file.mime"]);
-    const b = parseExpandSpecs(["file.mime", "file.url"]);
-    expect(expandHashKey(a)).toBe(expandHashKey(b));
-  });
-
-  it("distinguishes whole-row from projected", () => {
-    const whole = parseExpandSpecs(["file"]);
-    const projected = parseExpandSpecs(["file.url"]);
-    expect(expandHashKey(whole)).not.toBe(expandHashKey(projected));
-  });
-
-  it("distinguishes different projection sets", () => {
-    const a = parseExpandSpecs(["file.url"]);
-    const b = parseExpandSpecs(["file.mime"]);
-    expect(expandHashKey(a)).not.toBe(expandHashKey(b));
-  });
-});
-
 // ─── hydrateExpansions ───────────────────────────────────────────────────────
 
 describe("hydrateExpansions", () => {
@@ -285,7 +232,6 @@ describe("hydrateExpansions", () => {
       {
         refField: "file",
         targetType: "file",
-        targetClass: FileModel as any,
         projection: null,
       },
     ];
@@ -315,7 +261,6 @@ describe("hydrateExpansions", () => {
       {
         refField: "file",
         targetType: "file",
-        targetClass: FileModel as any,
         projection: new Set(["url"]),
       },
     ];
@@ -351,7 +296,6 @@ describe("hydrateExpansions", () => {
         {
           refField: "file",
           targetType: "file",
-          targetClass: FileModel as any,
           projection: null,
         },
       ],
@@ -371,7 +315,6 @@ describe("hydrateExpansions", () => {
         {
           refField: "file",
           targetType: "file",
-          targetClass: FileModel as any,
           projection: null,
         },
       ],
@@ -392,7 +335,6 @@ describe("hydrateExpansions", () => {
         {
           refField: "file",
           targetType: "file",
-          targetClass: FileModel as any,
           projection: null,
         },
       ],
@@ -432,13 +374,11 @@ describe("hydrateExpansions", () => {
         {
           refField: "file",
           targetType: "file",
-          targetClass: FileModel as any,
           projection: null,
         },
         {
           refField: "owner",
           targetType: "user",
-          targetClass: UserModel as any,
           projection: null,
         },
       ],

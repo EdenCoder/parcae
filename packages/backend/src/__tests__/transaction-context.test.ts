@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { Model } from '@parcae/model';
+
 import { BackendAdapter } from '../adapters/model';
 import { clearHooks, hook } from '../routing/hook';
 import {
@@ -94,18 +96,14 @@ function makeAdapterKnex(failCommit = false) {
   return { knex, committed, writes };
 }
 
-const AdapterModel: any = {
-  type: 'txitem',
-  __schema: { name: 'string' },
-};
+class AdapterModel extends Model {
+  static type = 'txitem' as const;
+  static __schema = { name: 'string' as const };
+  name = '';
+}
 
 function adapterModel(id: string): any {
-  return {
-    constructor: AdapterModel,
-    id,
-    __data: { id, name: id },
-    __isNew: true,
-  };
+  return AdapterModel.bind({} as any).create({ id, name: id });
 }
 
 describe('withTransaction', () => {

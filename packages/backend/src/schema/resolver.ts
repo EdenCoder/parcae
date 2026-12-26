@@ -1,16 +1,12 @@
 /**
- * SchemaResolver — reads actual TypeScript types from model source files via ts-morph.
+ * A model's columns, from the TypeScript types of its fields:
  *
- * No transformers, no build plugins, no runtime hacks. Reads your .ts files
- * directly using the TypeScript Compiler API and extracts property types.
- *
- * Type mapping:
- *   string            → "string"    (VARCHAR)
- *   number            → "number"    (DOUBLE PRECISION)
- *   boolean           → "boolean"   (BOOLEAN)
- *   Date              → "datetime"  (TIMESTAMP)
- *   Ref<Model>        → { kind: "ref", target: Constructor }
- *   object/array/any  → "json"      (JSONB)
+ *   string           → VARCHAR, and `Text` → TEXT
+ *   number           → DOUBLE PRECISION
+ *   boolean          → BOOLEAN
+ *   Date             → TIMESTAMP
+ *   Ref<Model>       → the id of the other row
+ *   everything else  → JSONB
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -78,40 +74,18 @@ function isParcaeRef(declarations: readonly Node[]): boolean {
 
 // ─── Type Resolution ─────────────────────────────────────────────────────────
 
-/**
- * Treat `string & T` (and other intersections that contain `string`)
- * as a plain string for column-type purposes. The autocomplete-with-
- * fallback pattern `"x" | "y" | (string & {})` is the canonical TS
- * trick for "known values + open extension"; without this check, the
- * `& {}` member doesn't match `isString()` and the whole union falls
- * through to "json" — which then makes Postgres treat the column as
- * JSONB and choke on bare string values.
- */
-function isStringLike(t: Type): boolean {
-  if (t.isStringLiteral() || t.isString()) return true;
-  if (t.isIntersection()) {
-    const parts = t.getIntersectionTypes();
-    if (parts.some((p) => p.isString() || p.isStringLiteral())) return true;
-  }
-  return false;
+/** The primitive that a value of `type` is. `string & T` is a string: a brand, or an open union's `(string & {})`. */
+function primitiveOf(type: Type): "string" | "number" | "boolean" | null {
+  const parts = type.isIntersection() ? type.getIntersectionTypes() : [type];
+  if (parts.some((part) => part.isString() || part.isStringLiteral())) return "string";
+  if (parts.some((part) => part.isNumber() || part.isNumberLiteral())) return "number";
+  if (parts.some((part) => part.isBoolean() || part.isBooleanLiteral())) return "boolean";
+  return null;
 }
 
-function isNumberLike(t: Type): boolean {
-  if (t.isNumberLiteral() || t.isNumber()) return true;
-  if (t.isIntersection()) {
-    const parts = t.getIntersectionTypes();
-    if (parts.some((p) => p.isNumber() || p.isNumberLiteral())) return true;
-  }
-  return false;
-}
-
-function isBooleanLike(t: Type): boolean {
-  if (t.isBooleanLiteral() || t.isBoolean()) return true;
-  if (t.isIntersection()) {
-    const parts = t.getIntersectionTypes();
-    if (parts.some((p) => p.isBoolean() || p.isBooleanLiteral())) return true;
-  }
-  return false;
+/** `Text` of `@parcae/model`: a string with no length limit. */
+function isText(type: Type): boolean {
+  return type.getAliasSymbol()?.getName() === "Text" || (type.isIntersection() && type.getText().includes('"Text"'));
 }
 
 function refTargetFromNode(
@@ -210,13 +184,7 @@ function modelReference(type: Type): Extract<ColumnType, { kind: "ref" }> | null
 }
 
 function resolveType(type: Type): ColumnType {
-  const text = type.getText();
-  const aliasName = type.getAliasSymbol()?.getName();
-
-  // Ref<Model> expands to a runtime union that includes raw ids and plain
-  // projected data. Resolve from its target type instead of treating that
-  // implementation union as JSON. Follow one named alias as well so
-  // `type UserRef = Ref<User>` keeps the same schema.
+  // `Ref<Model>` is a union of an id, a row and a model; its target says what it is.
   const target = refTarget(type);
   if (target) {
     const reference = modelReference(target);
@@ -240,51 +208,17 @@ function resolveType(type: Type): ColumnType {
         `Model value "${modelMember.getText()}" must be declared through Ref<T>`,
       );
     }
-    // Check if all members are the same primitive type
-    // e.g. "active" | "pending" | "completed" → string
-    // e.g. "x" | "y" | (string & {})           → string  (autocomplete-with-fallback)
-    if (nonNullTypes.length > 1 && nonNullTypes.every(isStringLike)) {
-      return "string";
-    }
-    if (nonNullTypes.length > 1 && nonNullTypes.every(isNumberLike)) {
-      return "number";
-    }
-    if (nonNullTypes.length > 1 && nonNullTypes.every(isBooleanLike)) {
-      return "boolean";
-    }
-    // Mixed-type union → json
-    return "json";
+    const [primitive, ...others] = new Set(nonNullTypes.map(primitiveOf));
+    return primitive && !others.length ? primitive : "json";
   }
 
-  // Text — branded string type for unlimited TEXT columns.
-  // Matches `Text` (string & { __brand: "Text" }) from @parcae/model.
-  // Alias-symbol check is the most reliable path: for imported type aliases
-  // ts-morph's getText() returns the full module path, not just "Text".
-  if (aliasName === "Text" || text === "Text" || text.includes('"Text"')) return "text";
-
-  // Primitives
-  if (type.isString() || type.isStringLiteral()) return "string";
-  if (type.isNumber() || type.isNumberLiteral()) return "number";
-  if (type.isBoolean() || type.isBooleanLiteral()) return "boolean";
-
+  if (isText(type)) return "text";
+  const primitive = primitiveOf(type);
+  if (primitive) return primitive;
   if (modelReference(type)) {
-    throw new Error(`Model reference "${text}" must be declared with Ref<T>`);
+    throw new Error(`Model reference "${type.getText()}" must be declared with Ref<T>`);
   }
-
-  // Date
-  if (text === "Date" || text.includes("Date")) return "datetime";
-
-  // Array → json
-  if (type.isArray()) return "json";
-
-  // Object types (interfaces, type literals, Record<>, etc.) → json
-  if (type.isObject()) return "json";
-
-  // any → json
-  if (type.isAny()) return "json";
-
-  // Default → json (covers unknown types, intersections, etc.)
-  return "json";
+  return type.getSymbol()?.getName() === "Date" ? "datetime" : "json";
 }
 
 /**
@@ -348,13 +282,7 @@ export class SchemaResolver {
         const modelClass = modelsByName.get(className);
         if (!modelClass) continue;
 
-        const schema = this.resolveClass(classDecl);
-        schemas.set(modelClass.type, schema);
-
-        // Inject onto the model constructor — `__schema` is on the
-        // `ModelConstructor` interface as an optional field, no cast
-        // needed.
-        modelClass.__schema = schema;
+        schemas.set(modelClass.type, this.resolveClass(classDecl));
       }
     }
 
@@ -410,37 +338,5 @@ export class SchemaResolver {
     }
 
     return schema;
-  }
-
-  /**
-   * Wire up ref targets to actual Model constructors.
-   */
-  resolveRefTargets(
-    schemas: Map<string, SchemaDefinition>,
-    models: ModelConstructor[],
-  ): void {
-    const modelsByName = new Map(models.map((m) => [m.name, m]));
-
-    for (const [, schema] of schemas) {
-      for (const [key, colDef] of Object.entries(schema)) {
-        if (
-          typeof colDef === "object" &&
-          colDef !== null &&
-          "kind" in colDef &&
-          colDef.kind === "ref"
-        ) {
-          const targetName = colDef.target?.type;
-          const targetModel = targetName
-            ? modelsByName.get(targetName)
-            : undefined;
-          if (targetModel) {
-            schema[key] = { kind: "ref", target: targetModel };
-          } else {
-            // Can't resolve ref — store as string (just the ID)
-            schema[key] = "string";
-          }
-        }
-      }
-    }
   }
 }
