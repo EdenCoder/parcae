@@ -681,17 +681,24 @@ export class BackendAdapter implements ModelAdapter {
     });
   }
 
-  /** Adds `amount` to a counter on many rows in one statement. Loaded models do not see it. */
+  /**
+   * Adds `amount` to a counter on many rows in one statement, and leaves none below `minimum`.
+   * Loaded models do not see it.
+   */
   async incrementMany(
     modelClass: ModelConstructor,
     ids: readonly string[],
     field: string,
     amount: number,
+    minimum?: number,
   ): Promise<void> {
     if (amount === 0 || ids.length === 0) return;
-    await this._atomically(true, () =>
-      this.write(tableName(modelClass)).whereIn("id", ids).increment(field, amount),
-    );
+    await this._atomically(true, () => {
+      const rows = this.write(tableName(modelClass)).whereIn("id", ids);
+      return minimum === undefined
+        ? rows.increment(field, amount)
+        : rows.update({ [field]: this.write.raw("GREATEST(?? + ?, ?)", [field, amount, minimum]) });
+    });
   }
 
   // ── Hooks ────────────────────────────────────────────────────────────

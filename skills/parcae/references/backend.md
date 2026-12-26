@@ -44,6 +44,7 @@ await app.start({ port: 3000 });
 | `onAuthenticatedRequest` | `(req, session, res) => void\|Promise`| Runs for each signed-in request, before its route. See below.                  |
 | `maxSubscriptionsPerSocket` | `number?`                          | Default 500. Env `PARCAE_MAX_SUBSCRIPTIONS_PER_SOCKET` overrides.              |
 | `maxClientQueryLimit`    | `number?`                             | The highest `limit` a client may ask for. Default 10,000.                      |
+| `onModelChange`          | `(type: string \| null) => void`      | Runs on each server after a write commits; `null` after a gap in the changes.  |
 
 Directory options are **not** auto-defaulted to conventional paths — every directory you want scanned must be passed.
 

@@ -250,6 +250,7 @@ function lazyQuery<T extends Model>(
   steps: any[] = [],
   keySteps: any[] = [],
   capturedAdapter: ModelAdapter | null = getBoundAdapter(modelClass),
+  options: { forceRefresh?: boolean; subscribe?: boolean } = {},
 ): QueryChain<WithRefs<T>> {
   const chain: any = {};
 
@@ -260,6 +261,7 @@ function lazyQuery<T extends Model>(
         [...steps, { method, args }],
         [...keySteps, { method, args: serializeLazyQueryArgs(args) }],
         capturedAdapter,
+        options,
       );
   }
 
@@ -269,11 +271,18 @@ function lazyQuery<T extends Model>(
       getBoundAdapter(modelClass) ??
       (await waitForClassAdapter(modelClass));
     let q = adapter.query(modelClass);
+    if (options.forceRefresh) q = q.withForceRefresh?.() ?? q;
+    if (options.subscribe !== undefined) q = q.withSubscribe?.(options.subscribe) ?? q;
     for (const step of steps) {
       q = (q as any)[step.method](...step.args);
     }
     return q;
   };
+
+  chain.withForceRefresh = () =>
+    lazyQuery(modelClass, steps, keySteps, capturedAdapter, { ...options, forceRefresh: true });
+  chain.withSubscribe = (subscribe: boolean) =>
+    lazyQuery(modelClass, steps, keySteps, capturedAdapter, { ...options, subscribe });
 
   chain.find = async () => (await resolve()).find();
   chain.first = async () => (await resolve()).first();
@@ -286,6 +295,7 @@ function lazyQuery<T extends Model>(
   chain.__modelType = modelClass.type;
   chain.__modelClass = modelClass;
   chain.__adapter = capturedAdapter;
+  if (options.subscribe !== undefined) chain.__subscribe = options.subscribe;
 
   return chain as QueryChain<WithRefs<T>>;
 }

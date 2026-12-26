@@ -74,6 +74,11 @@ export interface AppConfig {
   maxSubscriptionsPerSocket?: number;
   /** The highest `limit` a client query may ask for. Default 10,000. */
   maxClientQueryLimit?: number;
+  /**
+   * Runs on each server after a write to a model's table commits, whoever wrote it. It gets the
+   * model's type, or null after the change listener reconnects: any model may have changed.
+   */
+  onModelChange?: (type: string | null) => void;
 }
 
 export interface ParcaeApp {
@@ -267,9 +272,14 @@ export function createApp(config: AppConfig): ParcaeApp {
       }));
       changeBus.on((change) => {
         const type = typesByTable.get(change.table);
-        if (type) subscriptions.onModelChange(type, change);
+        if (!type) return;
+        subscriptions.onModelChange(type, change);
+        config.onModelChange?.(type);
       });
-      changeBus.onReconnect(() => subscriptions.refreshAll());
+      changeBus.onReconnect(() => {
+        subscriptions.refreshAll();
+        config.onModelChange?.(null);
+      });
       await changeBus.start();
     }
 

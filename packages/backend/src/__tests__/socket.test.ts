@@ -111,6 +111,21 @@ describe("a socket's session", () => {
     expect((await client.call("GET", "/me")).result).toBeNull();
   });
 
+  it("reads the query of a call as HTTP does, beside the data of a GET", async () => {
+    const client = connect(signedIn);
+    client.polka.get("/search", (req: any, res: any) => ok(res, req.query));
+    await client.ask("hello", { token: null });
+
+    const path = "/search?q=golden+hair&literal=golden%2Bhair&value=a=b?c&tag=one&tag=two";
+    expect((await client.call("GET", path, { __query: [] })).result).toEqual({
+      q: "golden hair",
+      literal: "golden+hair",
+      value: "a=b?c",
+      tag: ["one", "two"],
+      __query: [],
+    });
+  });
+
   it("serves nobody while the next person signs in", async () => {
     const next = later<AuthSession | null>();
     const client = connect((token) => (token === "u2" ? next.promise : signedIn(token)));

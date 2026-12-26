@@ -20,6 +20,24 @@ function createTransport(overrides: Partial<Transport> = {}): Transport {
   };
 }
 
+describe("a query of a bound model", () => {
+  it("keeps its subscribe and refresh options through later steps, and off its siblings", async () => {
+    const get = vi.fn(async (_path: string, _data: unknown) => ({ posts: [] }));
+    const query = Post.bind(new FrontendAdapter(createTransport({ get }))).where({ owner: "u1" });
+
+    const once = query.withSubscribe!(false).withForceRefresh!().limit(2);
+    expect(once.__subscribe).toBe(false);
+    await once.find();
+    await query.find();
+
+    const where = { method: "where", args: [{ owner: "u1" }] };
+    expect(get.mock.calls.map(([, data]) => data)).toEqual([
+      { __query: [where, { method: "limit", args: [2] }], __subscribe: false, __forceRefresh: true },
+      { __query: [where] },
+    ]);
+  });
+});
+
 describe("FrontendAdapter authoritative writes", () => {
   it("merges the root POST response into a new model", async () => {
     const post = vi.fn(async (_path: string, data: Record<string, any>) => ({

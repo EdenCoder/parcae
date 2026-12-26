@@ -202,6 +202,22 @@ describePostgres('QueryChain.update — bulk UPDATE terminal', () => {
     }
   });
 
+  it('counts many rows down no further than the minimum', async () => {
+    const Counter: any = { type: 'counter', __schema: { uses: 'integer' }, indexes: [] };
+    await adapter.ensureAllTables([Counter]);
+    await db('counters').insert([
+      { id: 'a', uses: 1 },
+      { id: 'b', uses: 5 },
+      { id: 'c', uses: 5 },
+    ]);
+    const uses = () => db('counters').orderBy('id').pluck('uses');
+
+    await adapter.incrementMany(Counter, ['a', 'b'], 'uses', -3, 0);
+    expect(await uses()).toEqual([0, 2, 5]);
+    await adapter.incrementMany(Counter, ['a', 'b'], 'uses', -3);
+    expect(await uses()).toEqual([-3, -1, 5]);
+  });
+
   it('rejects system fields and empty patches', async () => {
     const chain = adapter.query(JobModel).where({ id: 'a' });
     await expect(chain.update({})).rejects.toThrow(/non-empty/);

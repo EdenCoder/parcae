@@ -141,9 +141,11 @@ vi.mock("../server", () => ({
   listenServer: mocks.listenServer,
 }));
 
+import { Model } from "@parcae/model";
 import { createApp, indexModelTypesByTable, mountAuthRoutes } from "../app";
 import { normalizeModels } from "../discovery";
 import { getPubSub, getQueue } from "../services/context";
+import { QuerySubscriptionManager } from "../services/subscriptions";
 
 const claim = Symbol.for("@parcae/backend/app-start-claimed");
 
@@ -185,6 +187,33 @@ describe("application lifecycle", () => {
     await expect(createApp({ models: [] }).start()).rejects.toThrow(
       "app startup is one-shot",
     );
+  });
+
+  it("tells the app of each committed change and of a gap in them", async () => {
+    vi.spyOn(Model, "use").mockImplementation(() => {});
+    const heard: unknown[] = [];
+    vi.spyOn(QuerySubscriptionManager.prototype, "onModelChange").mockImplementation((type) => void heard.push(["live", type]));
+    vi.spyOn(QuerySubscriptionManager.prototype, "refreshAll").mockImplementation(() => void heard.push(["live", null]));
+    class CatalogRecord extends Model {
+      static type = "catalogRecord" as const;
+    }
+    const app = createApp({
+      models: [CatalogRecord],
+      onModelChange: (type) => void heard.push(["app", type]),
+    });
+    try {
+      await app.start({ port: 4000 });
+      const [bus] = mocks.buses;
+      const change = bus.on.mock.calls[0][0];
+      change({ table: "catalogRecords", op: "insert", id: "a" });
+      change({ table: "unknown", op: "insert", id: "a" });
+      bus.onReconnect.mock.calls[0][0]();
+      // The live queries come first, so an app that throws does not stop them.
+      expect(heard).toEqual([["live", "catalogRecord"], ["app", "catalogRecord"], ["live", null], ["app", null]]);
+    } finally {
+      await app.stop();
+      vi.restoreAllMocks();
+    }
   });
 
   it("mounts auth at the exact base path and its wildcard once each", () => {
