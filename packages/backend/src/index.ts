@@ -10,53 +10,24 @@ export { createApp } from "./app";
 export type { ParcaeApp, AppConfig } from "./app";
 
 // Config
-export {
-  parseConfig,
-  configSchema,
-  resolveRuntimeFlags,
-} from "./config";
+export { parseConfig } from "./config";
 export type { Config, RuntimeFlags } from "./config";
-
-// Server
-export { createServer_ } from "./server";
 
 // Adapters
 export { BackendAdapter, jsonKeys, publicColumns } from "./adapters/model";
 export type { BackendServices } from "./adapters/model";
-export { registerModelRoutes } from "./adapters/routes";
 
 // Services
-export { PubSub } from "./services/pubsub";
-export type { PubSubConfig } from "./services/pubsub";
+export type { PubSub } from "./services/pubsub";
 export { QueueService } from "./services/queue";
 export type { QueueConfig } from "./services/queue";
-export { QuerySubscriptionManager } from "./services/subscriptions";
-export type { QueryEmitEnvelope } from "./services/subscriptions";
-export { ChangeBus, PARCAE_CHANNEL } from "./services/change-bus";
-export type {
-  Change,
-  ChangeOp,
-  ChangeListener,
-} from "./services/change-bus";
 export {
-  ensureChangeTriggers,
-  verifyChangeTriggers,
-  triggerFunctionSql,
-  createTriggerSql,
-  PARCAE_CHANGE_CHANNEL,
-  TRIGGER_FUNCTION_NAME,
-  TRIGGER_FUNCTION_VERSION,
-} from "./services/change-triggers";
-export {
-  withTransaction,
   getActiveTransactionFrame,
-  activeTransactionHandle,
   runAfterCommitIfActive,
   setTransactionPrelude,
 } from "./services/transactionContext";
 export type {
   TransactionFrame,
-  WithTransactionDeps,
   TransactionPrelude,
 } from "./services/transactionContext";
 export {
@@ -67,31 +38,17 @@ export {
   getPubSub,
   getIo,
   getRuntimeFlags,
-  runWithRequestContext,
-  getRequestUser,
-  _setServices,
-  _clearServices,
   isRequestContext,
 } from "./services/context";
 
-// Auth (adapter interface — implementations in @parcae/auth-betterauth, @parcae/auth-clerk)
+// Auth (adapter interface — see @parcae/auth-betterauth)
 export type { AuthAdapter, AuthSession, AuthSetupContext } from "./auth";
 
 // Schema
-export { SchemaResolver } from "./schema/resolver";
-export { generateSchemas, loadCachedSchemas } from "./schema/generate";
+export { generateSchemas } from "./schema/generate";
 
 // Routing
-export {
-  route,
-  Controller,
-  getRoutes,
-  clearRoutes,
-  getSocketHandlers,
-  clearSocketHandlers,
-  runSocketChain,
-  requireSocketAuth,
-} from "./routing/route";
+export { route, getRoutes, clearRoutes } from "./routing/route";
 export type {
   RouteHandler,
   Middleware,
@@ -106,7 +63,7 @@ export type {
   SocketEntry,
 } from "./routing/route";
 
-export { hook, getHooks, getHooksFor, clearHooks } from "./routing/hook";
+export { hook, getHooksFor, clearHooks } from "./routing/hook";
 export type {
   HookTiming,
   HookAction,
@@ -116,7 +73,7 @@ export type {
   HookEntry,
 } from "./routing/hook";
 
-export { job, getJobs, getJob, clearJobs } from "./routing/job";
+export { job, getJobs, getJob } from "./routing/job";
 export type {
   JobHandler,
   JobContext,
@@ -124,7 +81,7 @@ export type {
   JobEntry,
 } from "./routing/job";
 
-export { cron, getCrons, getCron, clearCrons } from "./routing/cron";
+export { cron } from "./routing/cron";
 export type {
   CronHandler,
   CronContext,
@@ -132,11 +89,7 @@ export type {
   CronEntry,
 } from "./routing/cron";
 
-export {
-  migration,
-  getMigrations,
-  clearMigrations,
-} from "./routing/migration";
+export { migration } from "./routing/migration";
 export type {
   Engine,
   MigrationContext,
@@ -145,44 +98,9 @@ export type {
   MigrationEntry,
 } from "./routing/migration";
 
-export {
-  runMigrations,
-  ParcaeMigrationSource,
-  MIGRATIONS_TABLE,
-} from "./adapters/migrations";
-export type {
-  RunMigrationsOptions,
-  RunMigrationsResult,
-} from "./adapters/migrations";
-
-export {
-  discoverMigrations,
-  listMigrationFiles,
-} from "./adapters/migration-discovery";
-
-export {
-  META_TABLE,
-  MigrationChecksumError,
-  buildListing,
-  classifyStatement,
-  effectFromMeta,
-  effectLabel,
-  ensureMetaTable,
-  rowCountOf,
-  readMetaRows,
-  sha256File,
-  verifyChecksums,
-  writeMetaRow,
-} from "./adapters/migration-meta";
-export type {
-  MigrationEffect,
-  MigrationListing,
-  MigrationMetaRow,
-  MigrationState,
-  StatementKind,
-} from "./adapters/migration-meta";
-
-export { detectEngine } from "./adapters/engine";
+export { MIGRATIONS_TABLE } from "./adapters/migrations";
+export { META_TABLE } from "./adapters/migration-meta";
+export { discoverMigrations } from "./adapters/migration-discovery";
 
 // Search
 export { searchAll } from "./search";

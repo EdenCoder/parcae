@@ -6,7 +6,6 @@
  *
  * Auth adapters implement this interface. The framework provides:
  * - @parcae/auth-betterauth — Better Auth (self-hosted, same Postgres)
- * - @parcae/auth-clerk — Clerk (external, proxied to local User model)
  *
  * The User Model is always a real, managed Parcae Model.
  * Auth adapters resolve identity and sync user data into it.
@@ -46,7 +45,6 @@ export interface AuthAdapter {
    * Optional: HTTP routes the auth provider needs mounted.
    *
    * Better Auth: { basePath: "/v1/auth", handler: auth.handler }
-   * Clerk: { basePath: "/webhooks/clerk", handler: webhookHandler } or null
    */
   routes?: {
     basePath: string;

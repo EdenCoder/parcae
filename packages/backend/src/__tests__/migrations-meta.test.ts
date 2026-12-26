@@ -10,10 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   MigrationChecksumError,
   META_TABLE,
-  buildListing,
   classifyStatement,
-  effectFromMeta,
-  effectLabel,
   ensureMetaTable,
   rowCountOf,
   readMetaRows,
@@ -39,10 +36,8 @@ function makeEntry(overrides: Partial<MigrationEntry> = {}): MigrationEntry {
   return {
     name: overrides.name ?? "m",
     up: overrides.up ?? (async () => {}),
-    down: overrides.down ?? null,
     transaction: overrides.transaction ?? true,
     description: overrides.description ?? null,
-    ticket: overrides.ticket ?? null,
     path: overrides.path ?? null,
   };
 }
@@ -57,7 +52,6 @@ function makeMeta(
     name: overrides.name,
     checksum: overrides.checksum ?? "",
     description: overrides.description ?? null,
-    ticket: overrides.ticket ?? null,
     durationMs: overrides.durationMs ?? 0,
     writes: overrides.writes ?? 0,
     rowsAffected: overrides.rowsAffected ?? 0,
@@ -144,7 +138,6 @@ describePostgres("ensureMetaTable", () => {
         name: "x",
         checksum: "a".repeat(64),
         description: "desc",
-        ticket: "T-1",
         durationMs: 42,
         writes: 3,
         rowsAffected: 5,
@@ -154,7 +147,6 @@ describePostgres("ensureMetaTable", () => {
     const row = rows.get("x")!;
     expect(row.checksum).toBe("a".repeat(64));
     expect(row.description).toBe("desc");
-    expect(row.ticket).toBe("T-1");
     expect(row.durationMs).toBe(42);
     expect(row.writes).toBe(3);
     expect(row.rowsAffected).toBe(5);
@@ -215,7 +207,6 @@ describe("verifyChecksums", () => {
           name: "a",
           checksum: sha256File(path),
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -236,7 +227,6 @@ describe("verifyChecksums", () => {
           name: "a",
           checksum: "f".repeat(64), // arbitrary different hash
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -264,7 +254,6 @@ describe("verifyChecksums", () => {
           name: "a",
           checksum: "f".repeat(64),
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -285,7 +274,6 @@ describe("verifyChecksums", () => {
           name: "a",
           checksum: "", // baselined without source, no checksum recorded
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -306,7 +294,6 @@ describe("verifyChecksums", () => {
           name: "a",
           checksum: "f".repeat(64),
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -331,7 +318,6 @@ describe("verifyChecksums", () => {
           name: "m_a",
           checksum: "f".repeat(64),
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -344,7 +330,6 @@ describe("verifyChecksums", () => {
           name: "m_b",
           checksum: "e".repeat(64),
           description: null,
-          ticket: null,
           durationMs: 0,
           writes: 0,
           rowsAffected: 0,
@@ -364,71 +349,7 @@ describe("verifyChecksums", () => {
   });
 });
 
-describe("buildListing", () => {
-  it("marks entries as pending when not in applied set", () => {
-    const entries = [makeEntry({ name: "a" })];
-    const result = buildListing(entries, new Set(), new Map());
-    expect(result[0]!.state).toBe("pending");
-  });
-
-  it("marks entries as applied when in applied set + checksum matches", () => {
-    const path = tempFile("content");
-    const entries = [makeEntry({ name: "a", path })];
-    const meta = new Map([
-      [
-        "a",
-        makeMeta({
-          name: "a",
-          checksum: sha256File(path),
-          durationMs: 5,
-          appliedAt: "t",
-        }),
-      ],
-    ]);
-    const result = buildListing(entries, new Set(["a"]), meta);
-    expect(result[0]!.state).toBe("applied");
-    expect(result[0]!.durationMs).toBe(5);
-  });
-
-  it("marks entries as drift when checksum differs", () => {
-    const path = tempFile("content");
-    const entries = [makeEntry({ name: "a", path })];
-    const meta = new Map([
-      [
-        "a",
-        {
-          name: "a",
-          checksum: "f".repeat(64),
-          description: null,
-          ticket: null,
-          durationMs: 0,
-          writes: 0,
-          rowsAffected: 0,
-          appliedAt: "",
-        },
-      ],
-    ]);
-    const result = buildListing(entries, new Set(["a"]), meta);
-    expect(result[0]!.state).toBe("drift");
-  });
-
-  it("adds orphan entries for applied names without a file", () => {
-    const result = buildListing([], new Set(["ghost"]), new Map());
-    expect(result).toHaveLength(1);
-    expect(result[0]!.name).toBe("ghost");
-    expect(result[0]!.state).toBe("orphan");
-  });
-
-  it("sorts by name", () => {
-    const entries = [
-      makeEntry({ name: "b" }),
-      makeEntry({ name: "a" }),
-      makeEntry({ name: "c" }),
-    ];
-    const result = buildListing(entries, new Set(), new Map());
-    expect(result.map((r) => r.name)).toEqual(["a", "b", "c"]);
-  });
-
+describe("effect counting", () => {
   it("classifies statements correctly", () => {
     expect(classifyStatement("SELECT 1")).toBe("read");
     expect(classifyStatement("  select * from t")).toBe("read");
@@ -457,74 +378,5 @@ describe("buildListing", () => {
     expect(rowCountOf({ rowCount: null })).toBeNull();
     expect(rowCountOf([{ id: 1 }])).toBeNull();
     expect(rowCountOf(null)).toBeNull();
-  });
-
-  it("effectFromMeta distinguishes baselined / read-only / no rows / rows", () => {
-    // durationMs=0 + writes=0 + rowsAffected=0 → baseline
-    expect(
-      effectFromMeta(
-        makeMeta({
-          name: "a",
-          durationMs: 0,
-          writes: 0,
-          rowsAffected: 0,
-        }),
-      ),
-    ).toEqual({ kind: "baseline" });
-
-    // writes=0 but durationMs>0 → read-only (probe-only run)
-    expect(
-      effectFromMeta(makeMeta({ name: "a", durationMs: 4, writes: 0 })),
-    ).toEqual({ kind: "read-only" });
-
-    // writes>0 but rowsAffected=0 → no rows
-    expect(
-      effectFromMeta(
-        makeMeta({ name: "a", durationMs: 2, writes: 1, rowsAffected: 0 }),
-      ),
-    ).toEqual({ kind: "no rows", writes: 1 });
-
-    // writes>0 and rowsAffected>0 → rows
-    expect(
-      effectFromMeta(
-        makeMeta({ name: "a", durationMs: 2, writes: 1, rowsAffected: 42 }),
-      ),
-    ).toEqual({ kind: "rows", rows: 42, writes: 1 });
-
-    expect(effectFromMeta(undefined)).toBeNull();
-  });
-
-  it("effectLabel produces readable strings", () => {
-    expect(effectLabel({ kind: "read-only" })).toBe("read-only");
-    expect(effectLabel({ kind: "no rows", writes: 1 })).toBe("no rows changed");
-    expect(effectLabel({ kind: "rows", rows: 1, writes: 1 })).toBe("1 row");
-    expect(effectLabel({ kind: "rows", rows: 42, writes: 3 })).toBe("42 rows");
-    expect(effectLabel({ kind: "baseline" })).toBe("baseline");
-    expect(effectLabel({ kind: "unknown" })).toBe("unknown");
-    expect(effectLabel(null)).toBe("");
-  });
-
-  it("prefers entry metadata over meta-row metadata when both exist", () => {
-    const entries = [
-      makeEntry({ name: "a", description: "from-entry", ticket: "FRE-1" }),
-    ];
-    const meta = new Map([
-      [
-        "a",
-        {
-          name: "a",
-          checksum: "",
-          description: "from-meta",
-          ticket: "old",
-          durationMs: 0,
-          writes: 0,
-          rowsAffected: 0,
-          appliedAt: "",
-        },
-      ],
-    ]);
-    const result = buildListing(entries, new Set(["a"]), meta);
-    expect(result[0]!.description).toBe("from-entry");
-    expect(result[0]!.ticket).toBe("FRE-1");
   });
 });

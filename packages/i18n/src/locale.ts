@@ -7,8 +7,6 @@ export interface ParcaeI18nConfig<TLocale extends string = string> {
   locales: readonly TLocale[];
   /** Locale used when no supported request/browser locale is found. */
   defaultLocale: TLocale;
-  /** Optional explicit fallback before defaultLocale. */
-  fallbackLocale?: TLocale;
   /** Load a compiled Lingui catalog for the requested locale. */
   loadMessages: (locale: TLocale) => MaybePromise<Messages>;
   /** Lingui missing-message behavior. */
@@ -71,13 +69,6 @@ const DEFAULT_DETECTION: Required<LocaleDetectionOptions> = {
 export function defineI18n<TLocale extends string>(
   config: ParcaeI18nConfig<TLocale>,
 ): ParcaeI18nConfig<TLocale> {
-  assertI18nConfig(config);
-  return config;
-}
-
-export function assertI18nConfig<TLocale extends string>(
-  config: ParcaeI18nConfig<TLocale>,
-): void {
   if (!config.locales.length) {
     throw new Error("@parcae/i18n requires at least one locale");
   }
@@ -86,11 +77,7 @@ export function assertI18nConfig<TLocale extends string>(
       `@parcae/i18n defaultLocale "${config.defaultLocale}" is not in locales`,
     );
   }
-  if (config.fallbackLocale && !config.locales.includes(config.fallbackLocale)) {
-    throw new Error(
-      `@parcae/i18n fallbackLocale "${config.fallbackLocale}" is not in locales`,
-    );
-  }
+  return config;
 }
 
 export function normalizeLocale(locale: string): string {
@@ -226,7 +213,7 @@ function fallbackResolution<TLocale extends string>(
   source: LocaleSource,
 ): LocaleResolution<TLocale> {
   return {
-    locale: config.fallbackLocale ?? config.defaultLocale,
+    locale: config.defaultLocale,
     requestedLocale,
     source,
     match: "fallback",

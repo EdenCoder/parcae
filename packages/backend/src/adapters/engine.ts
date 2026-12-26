@@ -1,11 +1,3 @@
-/**
- * @parcae/backend — engine detection
- *
- * Pure, dependency-free engine detection. Used by BackendAdapter and by the
- * CLI, which doesn't want the full adapter stack just to know whether it's
- * talking to stock Postgres or AlloyDB.
- */
-
 import type { Knex } from "knex";
 
 export type Engine = "alloydb" | "postgres";

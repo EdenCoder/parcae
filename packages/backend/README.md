@@ -256,7 +256,7 @@ interface HookContext {
 }
 ```
 
-`enqueue` returns a BullMQ `Job`, or `false` when no queue is configured. `onError` registers a compensating cleanup that runs in LIFO order if any later before-hook, the DB write, or an after-hook throws — use it to roll back external side effects (Clerk users, S3 uploads, Stripe subscriptions).
+`enqueue` returns a BullMQ `Job`, or `false` when no queue is configured. `onError` registers a compensating cleanup that runs in LIFO order if any later before-hook, the DB write, or an after-hook throws — use it to roll back external side effects (S3 uploads, Stripe subscriptions).
 
 ### Hook Options
 
@@ -332,28 +332,18 @@ const app = createApp({
 
 `ENSURE_SCHEMA=true` makes startup run registered migrations, `ensureAllTables()`, and versioned realtime-trigger installation. A normal `RUN_SERVER=true` boot without the flag performs read-only catalog verification and fails if any managed table is missing the expected trigger.
 
-Migrations run lexicographically before the additive schema pass, use transactions by default, and share Knex's cross-process migration lock. State lives in `parcae_migrations`; checksum, description, ticket, duration, and effect metadata live in `parcae_migration_meta`.
+Migrations run lexicographically before the additive schema pass, use transactions by default, and share Knex's cross-process migration lock. State lives in `parcae_migrations`; checksum, description, duration, and effect metadata live in `parcae_migration_meta`.
 
-**Applied migration files are immutable and permanent.** Never edit one after application, and never delete it while its name remains in `parcae_migrations`. Edit drift throws `MigrationChecksumError`; a missing file makes Knex treat the migration directory as corrupt. Restore the original file and add a new compensating migration. The `--allow-checksum-drift` CLI flag and `PARCAE_ALLOW_CHECKSUM_DRIFT=true` startup variable are emergency, audit-visible bypasses only.
-
-The CLI manages registered migration files only. Automatic model columns, indexes, and realtime triggers still require an app schema step with `ENSURE_SCHEMA=true`.
-
-```bash
-npx parcae migrate:make add-post-slug
-npx parcae migrate:list
-npx parcae migrate:status
-npx parcae migrate:latest
-```
+**Applied migration files are immutable and permanent.** Never edit one after application, and never delete it while its name remains in `parcae_migrations`. Edit drift throws `MigrationChecksumError`; a missing file makes Knex treat the migration directory as corrupt. Restore the original file and add a new compensating migration. `PARCAE_ALLOW_CHECKSUM_DRIFT=true` starts in spite of an edit and logs it; it is for an emergency.
 
 ## PubSub
 
 Redis-backed cross-process application events. Falls back to an in-process `EventEmitter` when Redis is unavailable. Realtime model changes do not use this service.
 
 ```typescript
-import { PubSub } from "@parcae/backend";
+import { getPubSub } from "@parcae/backend";
 
-const pubsub = new PubSub({ url: "redis://localhost:6379" });
-await pubsub.building;
+const pubsub = getPubSub(); // the app's own, once it has started
 
 pubsub.emit("post:updated", { id: "abc" });
 pubsub.on("post:updated", (data) => { ... });
@@ -396,7 +386,6 @@ Auth is pluggable via the `AuthAdapter` interface. The framework doesn't ship wi
 | Package                   | Provider    | Users live...                                    |
 | ------------------------- | ----------- | ------------------------------------------------ |
 | `@parcae/auth-betterauth` | Better Auth | In your Postgres (same table as your User model) |
-| `@parcae/auth-clerk`      | Clerk       | In Clerk's cloud (proxied to your User model)    |
 
 ```typescript
 import { betterAuth } from "@parcae/auth-betterauth";
@@ -404,18 +393,6 @@ import { betterAuth } from "@parcae/auth-betterauth";
 const app = createApp({
   models: [User, Post],
   auth: betterAuth({ providers: ["email", "google"] }),
-});
-```
-
-```typescript
-import { clerk } from "@parcae/auth-clerk";
-
-const app = createApp({
-  models: [User, Post],
-  auth: clerk({
-    secretKey: process.env.CLERK_SECRET_KEY!,
-    publishableKey: process.env.CLERK_PUBLISHABLE_KEY!,
-  }),
 });
 ```
 
@@ -430,7 +407,7 @@ The `User` Model is always a real, managed Parcae Model. Auth adapters resolve i
 At startup, `createApp()` generates type metadata into `.parcae/` (gitignored, like `.next/`):
 
 1. Runs the ts-morph schema resolver to extract TypeScript type metadata
-2. `SchemaResolver` maps types to column definitions
+2. Maps the types to column definitions
 3. Falls back to default-value inference if a type can't be resolved
 4. Caches resolved schemas to `.parcae/schema.json`
 
@@ -529,11 +506,11 @@ import { createApp } from "@parcae/backend";
 import type { ParcaeApp, AppConfig } from "@parcae/backend";
 
 // Adapter
-import { BackendAdapter, registerModelRoutes } from "@parcae/backend";
+import { BackendAdapter } from "@parcae/backend";
 import type { BackendServices } from "@parcae/backend";
 
 // Routing
-import { route, Controller, hook, job } from "@parcae/backend";
+import { route, hook, job, cron, migration } from "@parcae/backend";
 import type {
   RouteHandler,
   Middleware,
@@ -558,16 +535,8 @@ import {
 } from "@parcae/backend";
 
 // Services
-import {
-  PubSub,
-  QueueService,
-  QuerySubscriptionManager,
-} from "@parcae/backend";
-import { enqueue, enqueueMany, lock, getQueue, getPubSub } from "@parcae/backend";
-import type {
-  PubSubConfig,
-  QueueConfig,
-} from "@parcae/backend";
+import { enqueue, enqueueMany, lock, getQueue, getPubSub, QueueService } from "@parcae/backend";
+import type { PubSub, QueueConfig } from "@parcae/backend";
 
 // Auth (interface only — implementations in separate packages)
 import type {
@@ -577,27 +546,14 @@ import type {
 } from "@parcae/backend";
 
 // Schema
-import {
-  SchemaResolver,
-  generateSchemas,
-  loadCachedSchemas,
-} from "@parcae/backend";
+import { generateSchemas } from "@parcae/backend";
 
 // Config
-import { parseConfig, configSchema } from "@parcae/backend";
+import { parseConfig } from "@parcae/backend";
 import type { Config } from "@parcae/backend";
 
 // Registry utilities
-import {
-  getRoutes,
-  clearRoutes,
-  getHooks,
-  getHooksFor,
-  clearHooks,
-  getJobs,
-  getJob,
-  clearJobs,
-} from "@parcae/backend";
+import { getRoutes, clearRoutes, getHooksFor, clearHooks, getJobs, getJob } from "@parcae/backend";
 
 // Convenience re-export
 import { Model } from "@parcae/backend";

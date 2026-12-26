@@ -190,12 +190,12 @@ describe("application lifecycle", () => {
   it("mounts auth at the exact base path and its wildcard once each", () => {
     const handler = vi.fn();
     const app = { all: vi.fn() };
-    mountAuthRoutes(app, { basePath: "/webhooks/clerk", handler });
+    mountAuthRoutes(app, { basePath: "/webhooks/auth", handler });
 
     const calls = app.all.mock.calls;
     expect(calls.map((call: any[]) => call[0])).toEqual([
-      "/webhooks/clerk",
-      "/webhooks/clerk/*",
+      "/webhooks/auth",
+      "/webhooks/auth/*",
     ]);
     expect(calls[0]![1]).toBe(calls[1]![1]);
   });

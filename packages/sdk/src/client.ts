@@ -122,16 +122,3 @@ export function createClient(config: ClientConfig): ParcaeClient {
 
   return client;
 }
-
-/** Runs `operation` on a socket of its own and always closes it: for one task in the background. */
-export async function withIsolatedClient<T>(
-  config: ClientConfig,
-  operation: (client: ParcaeClient) => Promise<T>,
-): Promise<T> {
-  const client = createClient(config);
-  try {
-    return await operation(client);
-  } finally {
-    client.dispose();
-  }
-}

@@ -3,7 +3,7 @@
 Source: `packages/sdk/src/`
 
 The SDK is the browser/React-side client for a Parcae backend. There is exactly one
-transport — `SocketTransport` (Socket.IO over WebSocket). It owns three orthogonal
+transport, Socket.IO over WebSocket. It owns three orthogonal
 concerns: the socket, a `ConnectionMachine` (is the wire usable?), and a
 `SessionMachine` (who is the user?). Connection and session lifetimes are
 independent — a TCP blip never signs anyone out, and a sign-out never drops the
@@ -39,7 +39,7 @@ interface ClientConfig {
   `FrontendAdapter`. Reuse a client explicitly when identity should be shared.
 - If no default model adapter exists, the first client installs its adapter once.
   Use `client.bind(ModelClass)` for explicit and multiple client contexts.
-- There is **no** `transport` option — `SocketTransport` is hard-wired.
+- There is **no** `transport` option.
 
 ### ParcaeClient surface
 
@@ -89,9 +89,9 @@ const AdminPost = adminClient.bind(Post);
 Paths are version-prefixed automatically: a call to `client.get("/posts")` is emitted
 as `GET /v1/posts`.
 
-## SocketTransport
+## The transport
 
-Source: `packages/sdk/src/transports/socket.ts` (exported as `SocketTransport`)
+Source: `packages/sdk/src/transports/socket.ts`
 
 - Socket.IO with `withCredentials: true`. WebSocket is the default; `createClient`
   accepts `transports: ["polling"]` or `transports: ["polling", "websocket"]` for
@@ -228,8 +228,7 @@ interface AuthClientAdapter {
 
 `onChange` fires on sign-in (non-null token), sign-out (null), and rotation (different
 non-null token). The Provider routes non-null → `client.refreshSession()`, null →
-`client.terminateSession()`. Implementations live in `@parcae/auth-betterauth/client`
-and `@parcae/auth-clerk/client`.
+`client.terminateSession()`. `@parcae/auth-betterauth/client` has one for Better Auth.
 
 ## React Integration
 
@@ -398,19 +397,17 @@ const result = await get("/settings");
 const created = await post("/posts", { title: "Hello" });
 ```
 
-### useSession / useConnection
+### useSession
 
-Source: `packages/sdk/src/react/useSession.ts`, `useConnection.ts`
-
-Each re-renders only on its own machine's transitions.
+Source: `packages/sdk/src/react/useSession.ts`
 
 ```tsx
 const { status, userId } = useSession();
 // status: "pending" | "anonymous" | "authenticated" | "terminated"
-
-const { status, isConnected, lastError, lastConnectedAt } = useConnection();
-// status: "idle" | "connecting" | "connected" | "disconnected"
 ```
+
+For the wire, read `client.connection`: `state.status` is `"idle"`, `"connecting"`, `"connected"` or
+`"disconnected"`, and `subscribe()` tells of a change.
 
 ### useModelAtomic / useModelsAtomic and signals
 
@@ -439,21 +436,17 @@ with the app):
 All accept `null`/`undefined` models (inert) and tolerate plain-object projections that lack
 the model EventEmitter surface.
 
-### useSocket
+### Your own events
 
-Source: `packages/sdk/src/react/useSocket.ts`
-
-Raw Socket.IO access over the existing authenticated connection.
+`useParcae()` answers the client. Its `send`, `subscribe` and `unsubscribe` carry your events on the
+same signed-in connection, and `subscribe` returns the way to stop.
 
 ```tsx
-const socket = useSocket(); // { emit, on, off }
+const client = useParcae();
 
-useEffect(() => socket.on("chat:chunk", (d) => {/* ... */}), []);
-socket.emit("chat:message", { text: "hello" });
+useEffect(() => client.subscribe("chat:chunk", (d) => {/* ... */}), [client]);
+client.send("chat:message", { text: "hello" });
 ```
-
-`on()` returns an unsubscribe function. `emit`/`on`/`off` delegate to
-`client.send`/`subscribe`/`unsubscribe`.
 
 ### useSaving
 
@@ -478,24 +471,3 @@ const [theme, setTheme, { isLoading }] = useSetting("theme", "light");
 - Loads via `GET /settings/{key}` and writes via `PUT /settings/{key}` with
   `{ value }`. Requires a backend `Setting`-style resource keyed by `key`/`value`.
 - Only fetches when the session is `authenticated`; stays at the default value otherwise.
-
-### Session Gate Components
-
-Source: `packages/sdk/src/react/gates.tsx`
-
-```tsx
-import { Authenticated, Unauthenticated, SessionLoading } from "@parcae/sdk/react";
-
-<Authenticated fallback={<Login />}>Welcome back!</Authenticated>
-<Unauthenticated>Please log in</Unauthenticated>
-<SessionLoading>Connecting…</SessionLoading>
-```
-
-Each gate reads `useSession()` and accepts
-a `fallback` prop (default `null`):
-
-| Component        | Renders `children` when status is | else renders `fallback` |
-| ---------------- | --------------------------------- | ----------------------- |
-| `Authenticated`  | `"authenticated"`                 | `fallback`              |
-| `Unauthenticated`| `"anonymous"`                     | `fallback`              |
-| `SessionLoading` | `"pending"`                       | `fallback`              |

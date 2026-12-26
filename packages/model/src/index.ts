@@ -7,14 +7,12 @@
 
 export {
   dateSafeClone,
-  flushChangeEmits,
   generateId,
   heldInOrder,
   holdings,
   Model,
   rowVersion,
   serializeLazyQueryArgs,
-  SYM_EXPANDED_REF,
   SYM_SERVER_MERGE,
   SYM_SERVER_PATCH,
   SYM_VERSION,
@@ -79,7 +77,4 @@ export type {
   PatchOp,
 } from "./adapters/types";
 
-export {
-  SESSION_BOUNDARY_ERRORS,
-  isSessionBoundaryError,
-} from "./session-boundary";
+export { SESSION_BOUNDARY_ERRORS } from "./session-boundary";

@@ -22,7 +22,7 @@
 import { betterAuth as createBetterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
 import { log } from "@parcae/backend";
-import { createAuthMiddleware, getOAuthState, isAPIError } from "better-auth/api";
+import { createAuthMiddleware, isAPIError } from "better-auth/api";
 import { parseState } from "better-auth/oauth2";
 import { bearer } from "better-auth/plugins/bearer";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
@@ -115,13 +115,6 @@ export interface BetterAuthConfig {
 }
 
 export type { GenericOAuthConfig };
-
-/**
- * The state of the OAuth consent a request is finishing, for a provider's own
- * `getUserInfo`: its `link` names the user an account joins. Null outside a
- * consent.
- */
-export { getOAuthState };
 
 export interface BetterAuthAdapter extends AuthAdapter {
   /** Close the adapter-owned database pool. App-owned pools are untouched. */

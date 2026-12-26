@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Model, SYM_SERVER_PATCH, flushChangeEmits } from "@parcae/model";
+import { Model, SYM_SERVER_PATCH } from "@parcae/model";
 import { effect, signal } from "@preact/signals-core";
 
 import { field, settled } from "../signals";
@@ -15,7 +15,7 @@ const adapter: any = { save: async () => {}, patch: async () => {}, remove: asyn
 describe("signals", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("a field moves only when its own value moves", () => {
+  it("a field moves only when its own value moves", async () => {
     const post = Post.hydrate(adapter, { id: "p1", title: "before", meta: { theme: "light" } });
     const seen: unknown[] = [];
     const stop = effect(() => {
@@ -23,7 +23,7 @@ describe("signals", () => {
     });
 
     post[SYM_SERVER_PATCH]([{ op: "replace", path: "/title", value: "after" }]);
-    flushChangeEmits();
+    await Promise.resolve();
     post.stage([{ op: "replace", path: "/meta/theme", value: "dark" }]);
 
     expect(seen).toEqual(["light", "dark"]);

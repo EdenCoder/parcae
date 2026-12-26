@@ -124,9 +124,9 @@ await post.sanitize(user); // override in subclass to strip fields
 
 ## Query Chain
 
-The `QueryChain<T>` interface supports 40+ chainable methods:
+The methods of `QueryChain<T>`:
 
-**Filtering:** `where`, `andWhere`, `orWhere`, `whereIn`, `whereNot`, `whereNotIn`, `whereNull`, `whereNotNull`, `whereBetween`, `whereRaw`, `orWhereRaw`, `orWhereIn`, `orWhereNull`, `whereExists`
+**Filtering:** `where`, `andWhere`, `orWhere`, `whereIn`, `whereNot`, `whereNotIn`, `whereNull`, `whereNotNull`, `whereBetween`, `whereRaw`, `orWhereRaw`, `orWhereIn`, `orWhereNull`
 
 **Ordering & Pagination:** `orderBy`, `orderByRaw`, `limit`, `offset`
 
@@ -134,9 +134,7 @@ The `QueryChain<T>` interface supports 40+ chainable methods:
 
 **Joins:** `join`, `innerJoin`, `leftJoin`, `rightJoin`
 
-**Aggregates:** `sum`, `avg`, `min`, `max`, `increment`, `decrement`
-
-**Terminal:** `find()`, `first()`, `count()`
+**Terminal:** `find()`, `first()`, `count()`, `sum()`, `update()`
 
 On the backend, each method directly mutates a Knex query. On the frontend, each method records a serializable `QueryStep` sent to the server for execution.
 
@@ -251,7 +249,6 @@ import {
   Model,
   generateId,
   dateSafeClone,
-  flushChangeEmits,
   FrontendAdapter,
   ops,
   CHAINABLE_METHODS,

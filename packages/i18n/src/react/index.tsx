@@ -195,14 +195,3 @@ export function useParcaeI18n<
   }
   return context as ParcaeI18nReactContext<TLocale>;
 }
-
-export function useLocale<TLocale extends string = string>(): [
-  TLocale,
-  (locale: string) => Promise<LocaleResolution<TLocale>>,
-] {
-  const { locale, setLocale } = useParcaeI18n<TLocale>();
-  return [locale, setLocale];
-}
-
-export { I18nProvider, Trans, useLingui } from "@lingui/react";
-export type { I18n, Messages };

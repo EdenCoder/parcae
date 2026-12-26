@@ -26,7 +26,7 @@
  * }, { priority: 0 });
  *
  * // Socket.IO event handlers:
- * route.on("chat:message", requireSocketAuth, async (ctx) => {
+ * route.on("chat:message", async (ctx) => {
  *   ctx.emit("chat:chunk", { delta: "hello" });
  * });
  * ```
@@ -260,7 +260,7 @@ function registerRoute(method: string, path: string, ...args: any[]): void {
  * route.post("/upload", auditLogMiddleware, (req, res) => { ... }, { priority: 50 });
  *
  * // Socket.IO event handlers (registered once per connection):
- * route.on("chat:message", requireSocketAuth, async (ctx) => {
+ * route.on("chat:message", async (ctx) => {
  *   ctx.emit("chat:chunk", { text: "..." });
  * });
  * ```
@@ -311,21 +311,3 @@ export const route = {
     });
   },
 };
-
-// ─── Socket Auth Middleware ──────────────────────────────────────────────────
-
-/**
- * Socket middleware that requires an authenticated session.
- * HTTP routes typically gate via the scope system or by checking
- * `req.session?.user?.id` directly (or via custom middleware).
- */
-export const requireSocketAuth: SocketMiddleware = (ctx, next) => {
-  if (!ctx.session?.user?.id) {
-    ctx.emit("error", { message: "Unauthorized" });
-    return;
-  }
-  return next();
-};
-
-/** An empty class that does nothing: routes register with `route.*`. */
-export class Controller {}

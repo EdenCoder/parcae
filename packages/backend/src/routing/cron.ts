@@ -44,10 +44,6 @@ export function getCrons(): CronEntry[] {
   return [...registeredCrons];
 }
 
-export function getCron(name: string): CronEntry | undefined {
-  return registeredCrons.find((c) => c.name === name);
-}
-
 export function clearCrons(): void {
   registeredCrons.length = 0;
 }

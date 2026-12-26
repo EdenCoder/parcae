@@ -93,9 +93,7 @@ Each `createClient()` call owns its own transport and authentication context. Re
 
 ## Transport
 
-### SocketTransport
-
-The only built-in transport. Socket.IO over WebSocket.
+Socket.IO over WebSocket, the only transport.
 
 - Bidirectional communication
 - One socket owned by each client
@@ -234,35 +232,17 @@ const client = useParcae();
 client.send("some:event", data);
 ```
 
-### useConnection
-
-Transport connection state.
-
-```tsx
-import { useConnection } from "@parcae/sdk/react";
-
-function StatusBadge() {
-  const { isConnected, status, lastError } = useConnection();
-  // status: "idle" | "connecting" | "connected" | "disconnected"
-  return <span>{isConnected ? "Online" : "Offline"}</span>;
-}
-```
-
 ### useSession
 
 Authenticated identity state from `SessionMachine`.
 
 ```tsx
-import { useSession, Authenticated, Unauthenticated, SessionLoading } from "@parcae/sdk/react";
+import { useSession } from "@parcae/sdk/react";
 
 function Account() {
   const { status, userId } = useSession();
   // status: "pending" | "anonymous" | "authenticated" | "terminated"
 }
-
-<Authenticated>Welcome back</Authenticated>
-<Unauthenticated>Please sign in</Unauthenticated>
-<SessionLoading>Connecting…</SessionLoading>
 ```
 
 ### useSetting
@@ -289,7 +269,6 @@ function ThemeToggle() {
 // Main
 import {
   createClient,
-  SocketTransport,
   SessionMachine,
   ConnectionMachine,
   field,
@@ -300,7 +279,6 @@ import {
 import type {
   ClientConfig,
   ParcaeClient,
-  SocketTransportConfig,
   ResyncEntry,
   ResyncResult,
   SessionState,
@@ -320,14 +298,9 @@ import {
   useModelAtomic,
   useModelsAtomic,
   useApi,
-  useSocket,
   useSetting,
   useSession,
-  useConnection,
   useSaving,
-  Authenticated,
-  Unauthenticated,
-  SessionLoading,
 } from "@parcae/sdk/react";
 ```
 

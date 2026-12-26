@@ -69,9 +69,7 @@ function makeAdapterKnex(failCommit = false) {
           writes.push(label);
           const changed = ids.flatMap((id) => rows.get(id) ?? []);
           for (const row of changed) row[field] = Number(row[field] ?? 0) + amount;
-          return Object.assign(Promise.resolve(changed.length), {
-            returning: async () => changed,
-          });
+          return Promise.resolve(changed.length);
         },
       };
       return query;
@@ -273,23 +271,19 @@ describe('withTransaction', () => {
     db.committed.set('one', { id: 'one', count: 5 });
     db.committed.set('two', { id: 'two', count: 7 });
     const adapter = new BackendAdapter({ read: db.knex, write: db.knex });
-    const model = { constructor: AdapterModel, id: 'one', count: 5 };
 
-    await adapter.increment(model, 'count', 2);
-    await adapter.decrement(model, 'count', 1);
     await adapter.incrementMany(AdapterModel, ['one', 'two'], 'count', 3);
-    expect(model.count).toBe(6);
-    expect(db.committed.get('one')?.count).toBe(9);
+    expect(db.committed.get('one')?.count).toBe(8);
     expect(db.committed.get('two')?.count).toBe(10);
 
     await expect(
       adapter.runInTransaction(async () => {
-        await adapter.increment(model, 'count', 100);
+        await adapter.incrementMany(AdapterModel, ['one'], 'count', 100);
         throw new Error('abort');
       }),
     ).rejects.toThrow('abort');
-    expect(db.committed.get('one')?.count).toBe(9);
-    expect(db.writes).toEqual(['root', 'root', 'root', 'trx']);
+    expect(db.committed.get('one')?.count).toBe(8);
+    expect(db.writes).toEqual(['root', 'trx']);
   });
 
   it('opens a transaction for one statement when a prelude must run in it', async () => {

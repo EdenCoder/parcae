@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { route, getRoutes, clearRoutes } from "../routing/route";
 import { hook, getHooks, getHooksFor, clearHooks } from "../routing/hook";
 import { job, getJob, getJobs, clearJobs } from "../routing/job";
-import { cron, getCron, getCrons, clearCrons } from "../routing/cron";
+import { cron, getCrons, clearCrons } from "../routing/cron";
 import { json, ok, error } from "../helpers";
 import { log } from "../logger";
 import { parseConfig, resolveRuntimeFlags } from "../config";
@@ -268,8 +268,7 @@ describe("cron registration", () => {
     const entry = cron("daily-digest", "0 7 * * *", () => {});
     expect(entry.name).toBe("daily-digest");
     expect(entry.pattern).toBe("0 7 * * *");
-    expect(getCrons().length).toBe(1);
-    expect(getCron("daily-digest")).toBe(entry);
+    expect(getCrons()).toEqual([entry]);
   });
 
   it("supports per-cron options (overlap, timezone)", () => {

@@ -5,9 +5,7 @@ import {
   resolveLocale,
   type LocaleDetectionOptions,
   type LocaleResolution,
-  type MaybePromise,
   type ParcaeI18nConfig,
-  type RequestLocaleInput,
 } from "./locale";
 
 export * from "./locale";
@@ -16,13 +14,6 @@ export * from "./catalog";
 export interface ParcaeI18nContext<TLocale extends string = string>
   extends LocaleResolution<TLocale> {
   i18n: I18n;
-}
-
-export interface I18nMiddlewareOptions extends LocaleDetectionOptions {
-  /** Set `Content-Language` on HTTP responses. Default: true. */
-  contentLanguage?: boolean;
-  /** Assign the context to `req.i18nContext`. Default: true. */
-  assignContext?: boolean;
 }
 
 export async function createI18n<TLocale extends string>(
@@ -37,26 +28,8 @@ async function contextOf<TLocale extends string>(
   resolution: LocaleResolution<TLocale>,
 ): Promise<ParcaeI18nContext<TLocale>> {
   const i18n = setupI18n({ missing: config.missing });
-  await activateLocale(i18n, config, resolution.locale);
+  await activateLocaleIfCurrent(i18n, config, resolution.locale, () => true);
   return { ...resolution, i18n };
-}
-
-export function createI18nSync<TLocale extends string>(
-  config: ParcaeI18nConfig<TLocale>,
-  requestedLocale?: string | null,
-): ParcaeI18nContext<TLocale> {
-  const resolution = resolveLocale(requestedLocale, config);
-  const i18n = setupI18n({ missing: config.missing });
-  activateLocaleSync(i18n, config, resolution.locale);
-  return { ...resolution, i18n };
-}
-
-export async function activateLocale<TLocale extends string>(
-  i18n: I18n,
-  config: ParcaeI18nConfig<TLocale>,
-  locale: TLocale,
-): Promise<void> {
-  await activateLocaleIfCurrent(i18n, config, locale, () => true);
 }
 
 /** @internal React cancellation boundary: stale loads never activate. */
@@ -76,69 +49,17 @@ export async function activateLocaleIfCurrent<TLocale extends string>(
   return true;
 }
 
-export function activateLocaleSync<TLocale extends string>(
-  i18n: I18n,
-  config: ParcaeI18nConfig<TLocale>,
-  locale: TLocale,
-): void {
-  const messages = config.loadMessages(locale);
-  if (isPromiseLike(messages)) {
-    throw new Error(
-      "@parcae/i18n createI18nSync requires a synchronous loadMessages function",
-    );
-  }
-  i18n.loadAndActivate({
-    locale,
-    locales: getFormatLocales(config, locale),
-    messages,
-  });
-}
-
 export function getFormatLocales<TLocale extends string>(
   config: ParcaeI18nConfig<TLocale>,
   locale: TLocale,
 ): Locales {
-  const locales = [locale];
-  if (config.fallbackLocale && config.fallbackLocale !== locale) {
-    locales.push(config.fallbackLocale);
-  }
-  if (
-    config.defaultLocale !== locale &&
-    config.defaultLocale !== config.fallbackLocale
-  ) {
-    locales.push(config.defaultLocale);
-  }
-  return locales;
-}
-
-export function formatDate(
-  locale: string | string[],
-  value: Date | number | string,
-  options: Intl.DateTimeFormatOptions = {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  },
-): string {
-  const date = value instanceof Date ? value : new Date(value);
-  return new Intl.DateTimeFormat(locale, options).format(date);
-}
-
-export function formatNumber(
-  locale: string | string[],
-  value: number | bigint,
-  options?: Intl.NumberFormatOptions,
-): string {
-  return new Intl.NumberFormat(locale, options).format(value);
+  return config.defaultLocale === locale ? [locale] : [locale, config.defaultLocale];
 }
 
 export function createI18nMiddleware<TLocale extends string>(
   config: ParcaeI18nConfig<TLocale>,
-  options: I18nMiddlewareOptions = {},
+  options: LocaleDetectionOptions = {},
 ) {
-  const contentLanguage = options.contentLanguage ?? true;
-  const assignContext = options.assignContext ?? true;
-
   return async function parcaeI18nMiddleware(
     req: any,
     res: any,
@@ -149,15 +70,15 @@ export function createI18nMiddleware<TLocale extends string>(
       const { locale, i18n } = context;
       req.locale = locale;
       req.i18n = i18n;
-      if (assignContext) req.i18nContext = context;
+      req.i18nContext = context;
 
       if (res?.locals) {
         res.locals.locale = locale;
         res.locals.i18n = i18n;
-        if (assignContext) res.locals.i18nContext = context;
+        res.locals.i18nContext = context;
       }
 
-      if (contentLanguage && typeof res?.setHeader === "function") {
+      if (typeof res?.setHeader === "function") {
         res.setHeader("Content-Language", locale);
       }
 
@@ -166,23 +87,6 @@ export function createI18nMiddleware<TLocale extends string>(
       next(err);
     }
   };
-}
-
-export async function withI18n<TLocale extends string, TResult>(
-  input: RequestLocaleInput,
-  config: ParcaeI18nConfig<TLocale>,
-  handler: (ctx: ParcaeI18nContext<TLocale>) => MaybePromise<TResult>,
-  options?: LocaleDetectionOptions,
-): Promise<TResult> {
-  return handler(await contextOf(config, detectLocale(input, config, options)));
-}
-
-function isPromiseLike<T>(value: MaybePromise<T>): value is Promise<T> {
-  return Boolean(
-    value &&
-      typeof value === "object" &&
-      typeof (value as Promise<T>).then === "function",
-  );
 }
 
 export type { I18n, Messages };

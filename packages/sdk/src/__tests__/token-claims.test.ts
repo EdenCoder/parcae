@@ -15,7 +15,7 @@ function jwt(payload: object): string {
 
 const CLAIMS = {
   sub: "user_1",
-  iss: "https://clerk.example",
+  iss: "https://auth.example",
   sid: "sess_1",
   org_id: "org_1",
   org_role: "org:member",
@@ -68,36 +68,6 @@ describe("_authorizationClaims", () => {
     );
     expect(_authorizationClaims(a)).not.toEqual(
       _authorizationClaims(c),
-    );
-  });
-
-  // Clerk v2 session tokens carry fva (factor verification age, minutes),
-  // which ticks across pure rotations exactly like iat/exp. Two mints of the
-  // same authorization must match even when the minute boundary moved.
-  it("matches rotations of a Clerk v2-shaped token across an fva tick", () => {
-    const v2 = {
-      v: 2,
-      sub: "user_1",
-      sid: "sess_1",
-      iss: "https://clerk.example",
-      o: { id: "org_1", rol: "member", slg: "clinic-one" },
-      pla: "u:free",
-      fea: "o:assistant",
-    };
-    const first = jwt({ ...v2, fva: [7, -1], iat: 1000, exp: 1060 });
-    const second = jwt({ ...v2, fva: [8, -1], iat: 1030, exp: 1090 });
-    expect(_authorizationClaims(first)).toEqual(
-      _authorizationClaims(second),
-    );
-    const roleChange = jwt({
-      ...v2,
-      o: { ...v2.o, rol: "admin" },
-      fva: [8, -1],
-      iat: 1030,
-      exp: 1090,
-    });
-    expect(_authorizationClaims(first)).not.toEqual(
-      _authorizationClaims(roleChange),
     );
   });
 

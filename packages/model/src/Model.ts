@@ -102,8 +102,7 @@ export const SYM_VERSION = Symbol("parcae:version");
 const pendingChangeEmits = new Set<Model>();
 let flushScheduled = false;
 
-/** Emits every waiting `"change"` now, for a caller that cannot wait for the microtask. */
-export function flushChangeEmits(): void {
+function flushChangeEmits(): void {
   flushScheduled = false;
   // A listener may merge again; that row waits for the next microtask.
   const drain = Array.from(pendingChangeEmits);
@@ -468,10 +467,6 @@ export class Model extends EventEmitter {
 
   static hasAdapter(): boolean {
     return getBoundAdapter(this as unknown as ModelConstructor) !== null;
-  }
-
-  static waitForAdapter(): Promise<ModelAdapter> {
-    return waitForClassAdapter(this as unknown as ModelConstructor);
   }
 
   // ── Static Query Methods ───────────────────────────────────────────

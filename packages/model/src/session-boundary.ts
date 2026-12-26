@@ -13,12 +13,3 @@ export const SESSION_BOUNDARY_ERRORS = {
   notReconciled: "Session is not reconciled",
   terminated: "Session terminated",
 } as const;
-
-/** True when an error message marks a session/authorization boundary. */
-export function isSessionBoundaryError(message: string): boolean {
-  return (
-    message.includes(SESSION_BOUNDARY_ERRORS.changed) ||
-    message.includes(SESSION_BOUNDARY_ERRORS.notReconciled) ||
-    message.includes(SESSION_BOUNDARY_ERRORS.terminated)
-  );
-}

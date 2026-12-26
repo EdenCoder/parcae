@@ -1,31 +1,22 @@
 /**
- * Tests for the migration() registration API and the Knex-backed runner.
+ * The migration() registry and the runner.
  *
  * Database-backed cases run against an isolated Postgres schema when
  * PARCAE_TEST_DATABASE_URL is available.
  */
 
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Knex } from "knex";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  MIGRATIONS_TABLE,
-  ParcaeMigrationSource,
-  runMigrations,
-  writeMetaRowWithRetry,
-} from "../adapters/migrations";
-import * as metaModule from "../adapters/migration-meta";
-import { ensureMetaTable } from "../adapters/migration-meta";
+import { MIGRATIONS_TABLE, runMigrations, writeMetaRowWithRetry } from "../adapters/migrations";
+import type { MigrationMetaRow } from "../adapters/migration-meta";
 import { BackendAdapter } from "../adapters/model";
-import {
-  clearMigrations,
-  getMigrations,
-  migration,
-  type MigrationEntry,
-} from "../routing/migration";
+import { clearMigrations, getMigrations, migration } from "../routing/migration";
 import {
   createPostgresTestDatabase,
   describePostgres,
-  itPostgres,
   type PostgresTestDatabase,
 } from "./postgres-test";
 
@@ -38,15 +29,11 @@ describe("migration() registration", () => {
     expect(getMigrations()).toHaveLength(1);
     expect(getMigrations()[0]!.name).toBe("001-init");
     expect(getMigrations()[0]!.transaction).toBe(true);
-    expect(getMigrations()[0]!.down).toBeNull();
   });
 
   it("registers a migration with options", () => {
-    const down = async () => {};
-    migration("002-foo", { transaction: false, down }, async () => {});
-    const [entry] = getMigrations();
-    expect(entry!.transaction).toBe(false);
-    expect(entry!.down).toBe(down);
+    migration("002-foo", { transaction: false, description: "why" }, async () => {});
+    expect(getMigrations()).toMatchObject([{ transaction: false, description: "why" }]);
   });
 
   it("sorts lexicographically regardless of registration order", () => {
@@ -76,121 +63,16 @@ describe("migration() registration", () => {
   });
 });
 
-describe("ParcaeMigrationSource", () => {
-  function makeEntry(overrides: Partial<MigrationEntry> = {}): MigrationEntry {
-    return {
-      name: overrides.name ?? "a",
-      up: overrides.up ?? (async () => {}),
-      down: overrides.down ?? null,
-      transaction: overrides.transaction ?? true,
-      description: overrides.description ?? null,
-      ticket: overrides.ticket ?? null,
-      path: overrides.path ?? null,
-    };
-  }
-
-  it("returns entries verbatim", async () => {
-    const entries = [makeEntry({ name: "a" }), makeEntry({ name: "b" })];
-    const source = new ParcaeMigrationSource(entries, "postgres");
-    expect(await source.getMigrations([])).toEqual(entries);
-    expect(source.getMigrationName(entries[0]!)).toBe("a");
-  });
-
-  it("forwards transaction config to Knex", async () => {
-    const entry = makeEntry({ transaction: false });
-    const source = new ParcaeMigrationSource([entry], "postgres");
-    const content = await source.getMigration(entry);
-    expect(content.config).toEqual({ transaction: false });
-  });
-
-  itPostgres("calls up() with a context including db + engine and writes a meta row", async () => {
-    const database = await createPostgresTestDatabase();
-    const { db } = database;
-    try {
-      let capturedCtx: Parameters<MigrationEntry["up"]>[0] | null = null;
-      const entry = makeEntry({
-        name: "a",
-        description: "probe",
-        ticket: "T-1",
-        up: async (ctx) => {
-          capturedCtx = ctx;
-        },
-      });
-      const source = new ParcaeMigrationSource([entry], "postgres");
-      const content = await source.getMigration(entry);
-
-      // Meta table must exist for the up() wrapper's insert to succeed.
-      await ensureMetaTable(db);
-
-      await content.up(db);
-      expect(capturedCtx).not.toBeNull();
-      expect(capturedCtx!.db).toBe(db);
-      expect(capturedCtx!.engine).toBe("postgres");
-      expect(capturedCtx!.log).toBeDefined();
-      expect(typeof capturedCtx!.ensureModel).toBe("function");
-
-      const rows = await db("parcae_migration_meta").select("*");
-      expect(rows).toHaveLength(1);
-      expect(rows[0]!.name).toBe("a");
-      expect(rows[0]!.description).toBe("probe");
-      expect(rows[0]!.ticket).toBe("T-1");
-      expect(typeof rows[0]!.durationMs).toBe("number");
-    } finally {
-      await database.close();
-    }
-  });
-
-  it("throws from down() when no down handler provided", async () => {
-    const entry = makeEntry({ name: "forward-only" });
-    const source = new ParcaeMigrationSource([entry], "postgres");
-    const content = await source.getMigration(entry);
-    await expect(content.down!({} as Knex)).rejects.toThrow(/forward-only/);
-  });
-
-  itPostgres("invokes user-provided down() and deletes the meta row", async () => {
-    const database = await createPostgresTestDatabase();
-    const { db } = database;
-    try {
-      await db.schema.createTable("parcae_migration_meta", (t) => {
-        t.string("name").primary();
-        t.string("checksum").notNullable();
-        t.text("description").nullable();
-        t.string("ticket").nullable();
-        t.integer("durationMs").notNullable();
-        t.string("appliedAt").notNullable();
-      });
-      await db("parcae_migration_meta").insert({
-        name: "reversible",
-        checksum: "",
-        description: null,
-        ticket: null,
-        durationMs: 0,
-        appliedAt: new Date().toISOString(),
-      });
-
-      const down = vi.fn(async () => {});
-      const entry = makeEntry({ name: "reversible", down });
-      const source = new ParcaeMigrationSource([entry], "postgres");
-      const content = await source.getMigration(entry);
-      await content.down!(db);
-      expect(down).toHaveBeenCalledTimes(1);
-
-      const rows = await db("parcae_migration_meta").select("*");
-      expect(rows).toHaveLength(0);
-    } finally {
-      await database.close();
-    }
-  });
-});
-
 describePostgres("runMigrations", () => {
   let db: Knex;
+  let adapter: BackendAdapter;
   let database: PostgresTestDatabase;
 
   beforeEach(async () => {
     clearMigrations();
     database = await createPostgresTestDatabase();
     db = database.db;
+    adapter = new BackendAdapter({ read: db, write: db });
   });
 
   afterEach(async () => {
@@ -199,12 +81,7 @@ describePostgres("runMigrations", () => {
   });
 
   it("is a no-op with no registered migrations", async () => {
-    const result = await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
-    expect(result).toEqual({ applied: [], total: 0 });
+    expect(await runMigrations(adapter)).toEqual([]);
     expect(await db.schema.hasTable(MIGRATIONS_TABLE)).toBe(false);
   });
 
@@ -219,15 +96,10 @@ describePostgres("runMigrations", () => {
       await db.schema.createTable("t1", (t) => t.string("id"));
     });
 
-    const result = await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    const applied = await runMigrations(adapter);
 
     expect(calls).toEqual(["first", "second"]);
-    expect(result.applied).toEqual(["001-first", "002-second"]);
-    expect(result.total).toBe(2);
+    expect(applied).toEqual(["001-first", "002-second"]);
     expect(await db.schema.hasTable("t1")).toBe(true);
     expect(await db.schema.hasTable("t2")).toBe(true);
   });
@@ -238,16 +110,8 @@ describePostgres("runMigrations", () => {
       runs++;
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
+    await runMigrations(adapter);
 
     expect(runs).toBe(1);
 
@@ -259,11 +123,7 @@ describePostgres("runMigrations", () => {
 
   it("uses the parcae_migrations table name (namespaced from knex default)", async () => {
     migration("001-init", async () => {});
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
     expect(await db.schema.hasTable("parcae_migrations")).toBe(true);
     expect(await db.schema.hasTable("knex_migrations")).toBe(false);
   });
@@ -277,11 +137,7 @@ describePostgres("runMigrations", () => {
     });
 
     await expect(
-      runMigrations({
-        db,
-        entries: getMigrations(),
-        engine: "postgres",
-      }),
+      runMigrations(adapter),
     ).rejects.toThrow();
 
     // Transaction should have rolled back the createTable
@@ -296,11 +152,7 @@ describePostgres("runMigrations", () => {
     migration("002-later", laterCalls);
 
     await expect(
-      runMigrations({
-        db,
-        entries: getMigrations(),
-        engine: "postgres",
-      }),
+      runMigrations(adapter),
     ).rejects.toThrow();
 
     expect(laterCalls).not.toHaveBeenCalled();
@@ -313,11 +165,7 @@ describePostgres("runMigrations", () => {
       void r;
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
 
     const rows = await db("parcae_migration_meta").select("*");
     expect(rows[0]!.writes).toBe(0);
@@ -329,11 +177,7 @@ describePostgres("runMigrations", () => {
       await db.schema.createTable("effect_ddl", (t) => t.string("id").primary());
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
 
     const rows = await db("parcae_migration_meta").select("*");
     expect(rows[0]!.writes).toBeGreaterThan(0);
@@ -355,11 +199,7 @@ describePostgres("runMigrations", () => {
       await db("effect_data").where({ name: "old" }).update({ name: "new" });
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
 
     const rows = await db("parcae_migration_meta").select("*");
     expect(rows[0]!.writes).toBe(1);
@@ -383,11 +223,7 @@ describePostgres("runMigrations", () => {
       await db("effect_iso").count("* as n").first();
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
 
     const rows = await db("parcae_migration_meta").select("*").orderBy("name");
     expect(rows[0]!.name).toBe("001-seed");
@@ -403,12 +239,28 @@ describePostgres("runMigrations", () => {
     migration("001-probe", async ({ engine }) => {
       seenEngine = engine;
     });
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "alloydb",
-    });
+    adapter.engine = "alloydb";
+    await runMigrations(adapter);
     expect(seenEngine).toBe("alloydb");
+  });
+
+  it("records what it ran", async () => {
+    migration("001-probe", { description: "probe" }, async () => {});
+    await runMigrations(adapter);
+    expect(await db("parcae_migration_meta").select("*")).toMatchObject([
+      { name: "001-probe", description: "probe", checksum: "", durationMs: expect.any(Number) },
+    ]);
+  });
+
+  it("refuses to run when the file of an applied migration was edited", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "parcae-migration-")), "001-edited.ts");
+    writeFileSync(path, "first");
+    migration("001-edited", async () => {}).path = path;
+    await runMigrations(adapter);
+
+    writeFileSync(path, "second");
+    await expect(runMigrations(adapter)).rejects.toThrow(/PARCAE_ALLOW_CHECKSUM_DRIFT/);
+    await expect(runMigrations(adapter, { allowChecksumDrift: true })).resolves.toEqual([]);
   });
 
   it("lets a migration opt out of the transaction", async () => {
@@ -421,21 +273,16 @@ describePostgres("runMigrations", () => {
       },
     );
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-    });
+    await runMigrations(adapter);
     expect(await db.schema.hasTable("no_tx")).toBe(true);
   });
 });
 
 describe("writeMetaRowWithRetry (non-tx meta atomicity)", () => {
-  const row: metaModule.MigrationMetaRow = {
+  const row: MigrationMetaRow = {
     name: "some-migration",
     checksum: "a".repeat(64),
     description: null,
-    ticket: null,
     durationMs: 1,
     writes: 0,
     rowsAffected: 0,
@@ -490,12 +337,14 @@ describePostgres("MigrationContext.ensureModel", () => {
   }
 
   let db: Knex;
+  let adapter: BackendAdapter;
   let database: PostgresTestDatabase;
 
   beforeEach(async () => {
     clearMigrations();
     database = await createPostgresTestDatabase();
     db = database.db;
+    adapter = new BackendAdapter({ read: db, write: db });
   });
 
   afterEach(async () => {
@@ -504,8 +353,6 @@ describePostgres("MigrationContext.ensureModel", () => {
   });
 
   it("creates model-declared columns when called from a migration", async () => {
-    const adapter = new BackendAdapter({ read: db, write: db });
-
     migration("001-backfill-probe", async ({ db, ensureModel }) => {
       await ensureModel(ProbeModel as any);
       // Column declared on __schema should now exist — backfill is safe.
@@ -517,12 +364,7 @@ describePostgres("MigrationContext.ensureModel", () => {
       });
     });
 
-    await runMigrations({
-      db,
-      entries: getMigrations(),
-      engine: "postgres",
-      adapter,
-    });
+    await runMigrations(adapter);
 
     expect(await db.schema.hasTable("probeitems")).toBe(true);
     expect(await db.schema.hasColumn("probeitems", "name")).toBe(true);
@@ -535,8 +377,6 @@ describePostgres("MigrationContext.ensureModel", () => {
   });
 
   it("is idempotent — re-running a migration that calls ensureModel is a no-op", async () => {
-    const adapter = new BackendAdapter({ read: db, write: db });
-
     // Pre-create the table with the model's columns to mimic a schema that's
     // already been ensured. ensureModel() should detect and skip.
     await db.schema.createTable("probeitems", (t) => {
@@ -554,18 +394,11 @@ describePostgres("MigrationContext.ensureModel", () => {
     });
 
     await expect(
-      runMigrations({
-        db,
-        entries: getMigrations(),
-        engine: "postgres",
-        adapter,
-      }),
+      runMigrations(adapter),
     ).resolves.toBeDefined();
   });
 
   it("rolls back ensureModel DDL when the migration fails inside its transaction", async () => {
-    const adapter = new BackendAdapter({ read: db, write: db });
-
     migration("001-fail-after-ensure", async ({ ensureModel }) => {
       await ensureModel(ProbeModel as any);
       // DDL committed inside the tx — if ensureModel threads the tx handle,
@@ -574,30 +407,10 @@ describePostgres("MigrationContext.ensureModel", () => {
     });
 
     await expect(
-      runMigrations({
-        db,
-        entries: getMigrations(),
-        engine: "postgres",
-        adapter,
-      }),
+      runMigrations(adapter),
     ).rejects.toThrow(/boom/);
 
     // Table must not exist: the tx rolled back the createTable from ensureModel.
     expect(await db.schema.hasTable("probeitems")).toBe(false);
-  });
-
-  it("throws with a recovery hint when runMigrations is called without an adapter", async () => {
-    migration("001-needs-adapter", async ({ ensureModel }) => {
-      await ensureModel(ProbeModel as any);
-    });
-
-    await expect(
-      runMigrations({
-        db,
-        entries: getMigrations(),
-        engine: "postgres",
-        // adapter intentionally omitted
-      }),
-    ).rejects.toThrow(/ensureModel\(\) is unavailable/);
   });
 });

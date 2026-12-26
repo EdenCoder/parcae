@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { setupI18n } from "@lingui/core";
 import {
   activateLocaleIfCurrent,
-  createI18nSync,
+  createI18n,
   defineI18n,
   detectLocale,
   parseAcceptLanguage,
@@ -99,8 +99,8 @@ describe("@parcae/i18n locale negotiation", () => {
     });
   });
 
-  it("creates a synchronous Lingui instance for static catalogs", () => {
-    const ctx = createI18nSync(config, "fr");
+  it("creates a Lingui instance for a locale", async () => {
+    const ctx = await createI18n(config, "fr");
 
     expect(ctx.locale).toBe("fr");
     expect(ctx.i18n.locale).toBe("fr");

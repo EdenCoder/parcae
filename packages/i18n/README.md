@@ -83,20 +83,6 @@ The negotiated `/v1/locale` response is `private, no-store` because middleware
 may supply an unkeyed request locale. The explicit `/v1/locale/:locale` response
 is publicly cacheable and includes `Content-Language`.
 
-For route-local usage without middleware:
-
-```ts
-import { withI18n } from "@parcae/i18n";
-
-route.get("/v1/greeting", async (req, res) => {
-  const body = await withI18n(req, i18nConfig, ({ i18n, locale }) => ({
-    locale,
-    greeting: i18n._({ id: "api.greeting", message: "Hello" }),
-  }));
-  ok(res, body);
-});
-```
-
 Locale detection checks, in order:
 
 1. `req.locale` or `req.language`
@@ -106,8 +92,7 @@ Locale detection checks, in order:
 5. `Accept-Language`
 6. `defaultLocale`
 
-The names are configurable on `detectLocale`, `withI18n`, and
-`createI18nMiddleware`.
+The names are options of `createI18nMiddleware` and `registerI18nRoutes`.
 
 ## React
 
@@ -130,10 +115,10 @@ Use Lingui macros in app code:
 
 ```tsx
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useLocale } from "@parcae/i18n/react";
+import { useParcaeI18n } from "@parcae/i18n/react";
 
 export function LocaleSwitcher() {
-  const [locale, setLocale] = useLocale<"en" | "fr" | "ja">();
+  const { locale, setLocale } = useParcaeI18n<"en" | "fr" | "ja">();
   const { t } = useLingui();
 
   return (

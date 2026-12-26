@@ -155,7 +155,7 @@ Available only after a static returns a chain. From `CHAINABLE_METHODS` and the 
 .where(...) .andWhere(...) .orWhere(...)
 .whereIn(col, vals) .whereNot(...) .whereNotIn(col, vals)
 .whereNull(col) .whereNotNull(col) .whereBetween(col, [a, b])
-.whereRaw(q, ...b) .orWhereRaw(q, ...b) .orWhereIn(col, vals) .orWhereNull(col) .whereExists(cb)
+.whereRaw(q, ...b) .orWhereRaw(q, ...b) .orWhereIn(col, vals) .orWhereNull(col)
 
 // Search
 .search(term)
@@ -163,8 +163,6 @@ Available only after a static returns a chain. From `CHAINABLE_METHODS` and the 
 // Ordering & pagination
 .orderBy(col, "asc" | "desc")  .orderBy(false)  // false → skip ORDER BY + suppress realtime `order` envelope
 .orderByRaw(q, ...b)  .limit(n)  .offset(n)
-// NOTE: .basic(...) is on the QueryChain TS interface but is NOT runtime-installed
-// (absent from CHAINABLE_METHODS) — calling it type-checks but throws at runtime.
 
 // Selection & grouping
 .select(...cols) .distinct(...cols) .distinctOn(...cols)
@@ -176,10 +174,6 @@ Available only after a static returns a chain. From `CHAINABLE_METHODS` and the 
 // Modifiers
 .clearOrder() .clearSelect() .clearLimit() .from(table)
 
-// Aggregates (chainable form)
-.sum(col) .avg(col) .min(col) .max(col)
-.increment(col, amount?) .decrement(col, amount?)
-
 // Ref expansion (see below)
 .expand(...fields)
 
@@ -187,6 +181,7 @@ Available only after a static returns a chain. From `CHAINABLE_METHODS` and the 
 await chain.find()   // Promise<T[]>
 await chain.first()  // Promise<T | null>
 await chain.count()  // Promise<number>
+await chain.sum(col) // Promise<number>
 ```
 
 The list result array carries non-enumerable `__queryHash` and `__totalCount` properties attached by the frontend adapter.

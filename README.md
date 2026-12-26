@@ -47,7 +47,7 @@ Parcae is the opposite. Everything is TypeScript. The class _is_ the schema. The
 | **Types**              | Generated from DB, always one step behind | Flow from the class. Nothing to generate.         |
 | **Business logic**     | Edge Functions or Postgres triggers       | Hooks, jobs, routes — same codebase, same types   |
 | **Realtime**           | Postgres CDC (row-level)                  | Postgres triggers → targeted query diffs          |
-| **Auth**               | Proprietary, tied to their infra          | Pluggable — Better Auth, Clerk, or roll your own  |
+| **Auth**               | Proprietary, tied to their infra          | Pluggable — Better Auth or your own adapter       |
 | **Row-level security** | SQL policies (hard to test)               | TypeScript scope functions (composable, testable) |
 | **Background jobs**    | Not built in                              | BullMQ with retries and backoff                   |
 | **Lock-in**            | Deep                                      | Zero. Postgres; Redis only for jobs/events/locks  |
@@ -127,7 +127,6 @@ GET    /v1/health         status, uptime, model count
 | [`@parcae/backend`](./packages/backend)                 | createApp, auto-CRUD, hooks, jobs, PubSub, queue, schema resolution |
 | [`@parcae/sdk`](./packages/sdk)                         | Client SDK — Socket.IO transport, session lifecycle, React hooks    |
 | [`@parcae/auth-betterauth`](./packages/auth-betterauth) | Better Auth adapter — self-hosted, same Postgres                    |
-| [`@parcae/auth-clerk`](./packages/auth-clerk)           | Clerk adapter — external auth proxied to your User model            |
 | [`@parcae/i18n`](./packages/i18n)                       | Lingui-powered locale negotiation, backend middleware, React helper |
 
 ## Models
@@ -266,20 +265,6 @@ const app = createApp({
 });
 ```
 
-```typescript
-// external — Clerk users are proxied into your local User model
-import { clerk } from "@parcae/auth-clerk";
-
-const app = createApp({
-  models: [User, Post],
-  auth: clerk({
-    secretKey: process.env.CLERK_SECRET_KEY!,
-    publishableKey: process.env.CLERK_PUBLISHABLE_KEY!,
-    authorizedParties: ["https://app.example.com"],
-  }),
-});
-```
-
 `req.session.user` is available in every route handler and scope. On every Socket.IO connection, the client sends one `hello` with its current bearer token; the server resolves it and acknowledges the user ID before RPC calls proceed. Implement the `AuthAdapter` interface to bring whatever you want.
 
 ## Client SDK
@@ -333,7 +318,7 @@ function PostList() {
 
 `useQuery` is realtime. Row triggers publish compact `LISTEN/NOTIFY` messages after commit; every API process refreshes the affected cache from the primary and pushes surgical diffs (`add`, `remove`, `update`) to its clients. Safe updates fetch only the changed row or expansion, while membership/order changes and reconnect gaps fall back to a full scoped query. Redis is not in the model-change path.
 
-Other hooks: `useApi`, `useParcae`, `useSession`, `useConnection`, `useSetting`.
+Other hooks: `useApi`, `useParcae`, `useSession`, `useSetting`.
 
 ## Configuration
 
@@ -356,15 +341,7 @@ Schema mutation is explicit. With `ENSURE_SCHEMA=true`, startup runs registered 
 
 Registered migrations run lexicographically before the additive schema pass and are tracked in `parcae_migrations`. Parcae also records a SHA-256 checksum and metadata in `parcae_migration_meta`.
 
-**Never edit or delete an applied migration file.** Editing causes `MigrationChecksumError`; deleting leaves the Knex ledger pointing at a missing file and blocks later migrations. Revert the file and write a new compensating migration instead. `PARCAE_ALLOW_CHECKSUM_DRIFT=true` and `--allow-checksum-drift` are emergency audit-visible bypasses, not normal workflow.
-
-The CLI manages registered migration files only. Automatic model columns, indexes, and realtime triggers still require an app schema step with `ENSURE_SCHEMA=true`.
-
-```bash
-npx parcae migrate:make add-post-slug
-npx parcae migrate:list
-npx parcae migrate:latest
-```
+**Never edit or delete an applied migration file.** Editing causes `MigrationChecksumError`; deleting leaves the Knex ledger pointing at a missing file and blocks later migrations. Revert the file and write a new compensating migration instead. `PARCAE_ALLOW_CHECKSUM_DRIFT=true` starts in spite of an edit and logs it; it is for an emergency.
 
 ## Project structure
 
@@ -374,7 +351,6 @@ packages/
   backend/            @parcae/backend     — the server
   sdk/                @parcae/sdk         — the client
   auth-betterauth/    @parcae/auth-betterauth
-  auth-clerk/         @parcae/auth-clerk
   i18n/               @parcae/i18n        — Lingui integration helpers
 examples/
   basic/              working example app

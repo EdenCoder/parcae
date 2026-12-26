@@ -4,8 +4,8 @@
  * compared, and gives null.
  */
 
-/** Claims that move with every new token. `fva` is Clerk's age of the last sign-in, in minutes. */
-const VOLATILE_CLAIMS = new Set(["iat", "exp", "nbf", "jti", "fva"]);
+/** Claims that move with every new token. */
+const VOLATILE_CLAIMS = new Set(["iat", "exp", "nbf", "jti"]);
 
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

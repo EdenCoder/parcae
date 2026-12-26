@@ -681,18 +681,6 @@ export class BackendAdapter implements ModelAdapter {
     });
   }
 
-  async increment(model: any, field: string, amount = 1): Promise<void> {
-    const table = tableName(model.constructor);
-    const [row] = await this._atomically<Record<string, any>[]>(true, () =>
-      this.write(table).where("id", model.id).increment(field, amount).returning(field),
-    );
-    if (row) model[field] = row[field];
-  }
-
-  async decrement(model: any, field: string, amount = 1): Promise<void> {
-    await this.increment(model, field, -amount);
-  }
-
   /** Adds `amount` to a counter on many rows in one statement. Loaded models do not see it. */
   async incrementMany(
     modelClass: ModelConstructor,

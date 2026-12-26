@@ -68,7 +68,7 @@ fails does not keep the others open. `SCHEMA_ONLY=true` with `ENSURE_SCHEMA=true
 
 ## Runtime Flags & Process Roles
 
-A single binary runs in different roles by env. `resolveRuntimeFlags` produces `{ server, hooks, jobs, crons }`:
+A single binary runs in different roles by env. `getRuntimeFlags()` answers `{ server, hooks, jobs, crons }`:
 
 - **`RUN_SERVER`** (default `true`) — register CRUD routes, custom routes, Socket.IO RPC. When false the server still binds `PORT` and serves `/{version}/health` only.
 - **`RUN_HOOKS`** (default `true`) — invoke model lifecycle hooks. When false, hook files are still imported (side effects fire) but the adapter skips calling them.
@@ -121,7 +121,7 @@ Obsolete-column detection (columns in the DB no longer declared on the model) lo
 
 Source: `packages/backend/src/routing/migration.ts`, `packages/backend/src/adapters/migrations.ts`, `packages/backend/src/adapters/migration-meta.ts`
 
-For things `ensureTable()` can't do — renames, type changes, data backfills, new constraints against dirty data. Built on Knex's migrator with a custom `migrationSource` that reads from the in-memory registry populated by `migration()` calls. A companion `parcae_migration_meta` table stores per-migration data Knex doesn't track (checksum, description, ticket, duration).
+For things `ensureTable()` can't do — renames, type changes, data backfills, new constraints against dirty data. Built on Knex's migrator. The table `parcae_migration_meta` keeps what Knex does not: the checksum, the description, the duration and the rows changed.
 
 ```typescript
 // migrations/20260401000000-rename-type-columns.ts
@@ -129,7 +129,7 @@ import { migration } from "@parcae/backend";
 
 migration(
   "20260401000000-rename-type-columns",
-  { description: "Legacy type columns -> typed names", ticket: "FRE-200" },
+  { description: "Legacy type columns -> typed names" },
   async ({ db }) => {
     await db.raw(`ALTER TABLE activities RENAME COLUMN "type" TO "activityType"`);
   },
@@ -156,30 +156,14 @@ migration("20260402000000-concurrent-idx", { transaction: false }, async ({ db }
   migrations while a recorded file is missing ("the migration directory
   is corrupt"). Consolidate by leaving tombstone files in place.
 - State lives in `parcae_migrations` (Knex) + `parcae_migration_meta` (Parcae); written atomically inside each migration's transaction.
-- **Checksum drift detection**: editing an already-applied migration throws `MigrationChecksumError`. Bypass with `--allow-checksum-drift` (CLI) or `PARCAE_ALLOW_CHECKSUM_DRIFT=true`.
+- **Checksum drift detection**: editing an already-applied migration throws `MigrationChecksumError`. Bypass with `PARCAE_ALLOW_CHECKSUM_DRIFT=true`.
 - Multi-replica safe — Knex's `parcae_migrations_lock` uses `SELECT ... FOR UPDATE`.
-- Sort order is lexicographic by `name` — date-prefix by convention (`parcae migrate:make` writes a `YYYYMMDDHHMMSS-slug` name).
+- Sort order is lexicographic by `name` — date-prefix by convention (`YYYYMMDDHHMMSS-slug`).
 - Each runs in a transaction by default; opt out with `{ transaction: false }`.
-- Forward-only by default; rolling back without a `down` throws. Provide `{ down: ... }` for local-dev reversibility.
+- Forward-only: to undo a migration, write a new one.
+- A process killed during a migration leaves the lock taken, and the next start says so. Free it with `UPDATE parcae_migrations_lock SET is_locked = 0`.
 - Discovered before the DB opens (via `migrations: "./migrations"`); executed (with auth migrations and `ensureAllTables`) only when `ENSURE_SCHEMA=true`.
 - Use raw SQL (`db.raw(...)`), not Model APIs — migrations must stay correct if a model class is later renamed or removed.
-
-### CLI (`parcae migrate:*`)
-
-Source: `packages/backend/src/cli/**`. Ships as a `bin` in `@parcae/backend`:
-
-```
-pnpm parcae migrate:make rename-type-columns
-pnpm parcae migrate:list
-pnpm parcae migrate:status
-pnpm parcae migrate:latest
-pnpm parcae migrate:baseline 20260401000000-rename-type-columns  # stamp-as-applied
-pnpm parcae migrate:plan                                          # dry-run next pending, capture SQL
-pnpm parcae migrate:rollback                                      # requires down() on every migration in the last batch
-pnpm parcae migrate:unlock                                        # release a stuck lock
-```
-
-Global flags: `--json`, `--dir <path>`, `--db <url>`, `--allow-checksum-drift`. Each command reads `DATABASE_URL` from the cwd's `.env` unless `--db` is supplied. The CLI connects Knex directly — no schema resolution, no server, no queue — so it's fast and safe to run out-of-band (e.g. from CI before deploying a container).
 
 ### queryFromClient()
 
@@ -315,15 +299,16 @@ Each `route.*` accepts a path, zero-or-more middleware, the handler, and an opti
 ### Socket.IO Event Handlers (`route.on`)
 
 ```typescript
-import { route, requireSocketAuth } from "@parcae/backend";
+import { route } from "@parcae/backend";
 
-route.on("chat:message", requireSocketAuth, async (ctx) => {
+route.on("chat:message", async (ctx) => {
   // ctx: { socket, io, data, session, socketId, emit }
+  if (!ctx.session?.user) return ctx.emit("error", { message: "Unauthorized" });
   ctx.emit("chat:chunk", { delta: "hello" });
 });
 ```
 
-Registered once per connection. `requireSocketAuth` is the socket equivalent of an auth gate. Middleware chains run via `runSocketChain` (call `next()` to proceed).
+Registered once per connection. Middleware goes before the handler, as for a route: `(ctx, next)`.
 
 ### Response Helpers
 
@@ -359,10 +344,10 @@ hook.before(Post, "create", ({ model }) => {
 });
 
 // Compensating action for an external side effect
-hook.before(Patient, "create", async ({ model, onError }) => {
-  const clerkUser = await clerkClient.users.createUser({ ... });
-  onError(() => clerkClient.users.deleteUser(clerkUser.id)); // runs LIFO if a later step throws
-  model.id = clerkUser.id;
+hook.before(Customer, "create", async ({ model, onError }) => {
+  const customer = await stripe.customers.create({ ... });
+  onError(() => stripe.customers.del(customer.id)); // runs LIFO if a later step throws
+  model.stripeId = customer.id;
 });
 ```
 
@@ -403,7 +388,7 @@ existing. Register `create` when you want creation-only behavior.
 }
 ```
 
-`onError(fn)` registers a compensating action that runs in **LIFO** order if any later before-hook, the DB write, or an after-hook throws — for rolling back external side effects (Clerk users, S3 uploads, Stripe subscriptions). Cleanup errors are logged but never replace the original error. It is a **no-op in `async: true` hooks** (those run outside the caller's error path; a warning is logged). Database writes in the synchronous operation are already rolled back transactionally; use `onError` for external effects.
+`onError(fn)` registers a compensating action that runs in **LIFO** order if any later before-hook, the DB write, or an after-hook throws — for rolling back external side effects (S3 uploads, Stripe subscriptions). Cleanup errors are logged but never replace the original error. It is a **no-op in `async: true` hooks** (those run outside the caller's error path; a warning is logged). Database writes in the synchronous operation are already rolled back transactionally; use `onError` for external effects.
 
 ### Hook Execution Order
 
@@ -506,7 +491,7 @@ Searches across models in parallel, applies each model's `scope.read`, returns a
 
 ## Configuration
 
-Environment variables validated at startup via Zod (`configSchema`):
+Environment variables, checked at the start:
 
 | Variable            | Required    | Default        | Description                                                       |
 | ------------------- | ----------- | -------------- | ----------------------------------------------------------------- |

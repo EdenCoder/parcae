@@ -17,7 +17,6 @@ import { log } from "./logger";
 import { getCrons } from "./routing/cron";
 import { getHooks } from "./routing/hook";
 import { getJobs } from "./routing/job";
-import { getMigrations } from "./routing/migration";
 import { getRoutes, wrapHttpHandler, type Middleware } from "./routing/route";
 import { generateSchemas } from "./schema/generate";
 import { createServer_, listenServer } from "./server";
@@ -225,11 +224,7 @@ export function createApp(config: AppConfig): ParcaeApp {
     }
     if (ensureSchema) {
       // A rename must come first, or the additive pass makes an empty table beside the old one.
-      await runMigrations({
-        db: writeDb,
-        entries: getMigrations(),
-        engine: adapter.engine,
-        adapter,
+      await runMigrations(adapter, {
         allowChecksumDrift: process.env.PARCAE_ALLOW_CHECKSUM_DRIFT === "true",
       });
       await adapter.ensureAllTables(models);

@@ -4,7 +4,7 @@ description: >
   Guide to the Parcae TypeScript backend framework, where a Model class is
   simultaneously the schema, the REST/realtime API, and the type system. Use
   when reading, writing, or debugging code that imports @parcae/model,
-  @parcae/backend, @parcae/sdk, or the Parcae auth/analytics packages — defining
+  @parcae/backend, @parcae/sdk, or @parcae/auth-betterauth — defining
   Models, createApp() bootstrap, scopes, hooks, jobs, migrations, the React SDK,
   or realtime queries. Do not use for unrelated TypeScript, generic ORMs
   (Prisma/Drizzle), or non-Parcae Socket.IO/Knex code.
@@ -16,7 +16,7 @@ Your class IS the schema, the API, and the type system. One `createApp()` call b
 
 ## Packages
 
-`@parcae/model`, `@parcae/backend`, `@parcae/sdk`, `@parcae/auth-betterauth`, `@parcae/auth-clerk`, `@parcae/analytics`.
+`@parcae/model`, `@parcae/backend`, `@parcae/sdk`, `@parcae/auth-betterauth`, `@parcae/i18n`, `@parcae/lynx`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ Your class IS the schema, the API, and the type system. One `createApp()` call b
 | ------- | ----------------- | ----------------------------------------------------------------------------- |
 | Model   | `@parcae/model`   | Universal base class; runs isomorphically on frontend and backend             |
 | Backend | `@parcae/backend` | Server: Polka + Socket.IO + Knex (Postgres/AlloyDB) + BullMQ                  |
-| SDK     | `@parcae/sdk`     | Client: Socket.IO transport (the only transport), React hooks, session gates  |
+| SDK     | `@parcae/sdk`     | Client: Socket.IO transport (the only transport), React hooks                 |
 
 `@parcae/model` is standalone; backend and SDK both depend on it. Auth packages depend on backend + model.
 
@@ -80,7 +80,6 @@ Table name, the auto-CRUD path, and the list-response collection key all derive 
 
 - **references/model.md** — Model class, schema resolution, column types, query chain, save/patch/flush, references.
 - **references/backend.md** — createApp() startup, BackendAdapter, auto-CRUD + custom routes, hooks, jobs, migrations, config/env.
-- **references/sdk.md** — createClient(), SocketTransport, React hooks (useQuery, useApi, useSetting, session gates), ParcaeProvider.
-- **references/auth.md** — AuthAdapter interface, Better Auth, Clerk, session resolution.
+- **references/sdk.md** — createClient(), SocketTransport, React hooks (useQuery, useApi, useSetting, useSession), ParcaeProvider.
+- **references/auth.md** — AuthAdapter interface, Better Auth, session resolution.
 - **references/realtime.md** — PubSub (Redis), QuerySubscriptionManager, subscription lifecycle, diff ops.
-- **references/analytics.md** — @parcae/analytics: Period, ActivityEvent, Metric, Detector/Finding/StoryComposer, Contract, materialized views.

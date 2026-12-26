@@ -16,7 +16,7 @@ export type {
 export type { InitialRows } from "./reads";
 export type { AnsweredRow, RowStorage, ServerRow, StoredList, StoredRow, StoredWrite } from "./rows";
 
-export { keep, refusalOf } from "./writes";
+export { keep } from "./writes";
 export type { WriteMoment, WriteRefusal } from "./queue";
 
 export { useLiveQuery } from "./use-live-query";

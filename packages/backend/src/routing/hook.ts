@@ -25,18 +25,18 @@
  *
  * @example Compensating actions for external side effects via `ctx.onError`
  *
- * When a before-hook performs an external side effect (Clerk user create,
- * S3 upload, Stripe subscription, etc.) and the subsequent save fails, the
+ * When a before-hook performs an external side effect (S3 upload, Stripe
+ * subscription, etc.) and the subsequent save fails, the
  * external resource would otherwise leak. Register a cleanup with
  * `ctx.onError(fn)` co-located with the side effect. Cleanups run in LIFO
  * order if any later before-hook, the DB write, or an after-hook throws.
  * Cleanup failures are logged but never replace the original error.
  *
  * ```typescript
- * hook.before(Patient, "create", async ({ model, onError }) => {
- *   const clerkUser = await clerkClient.users.createUser({ ... });
- *   onError(() => clerkClient.users.deleteUser(clerkUser.id));
- *   model.id = clerkUser.id;
+ * hook.before(Customer, "create", async ({ model, onError }) => {
+ *   const customer = await stripe.customers.create({ ... });
+ *   onError(() => stripe.customers.del(customer.id));
+ *   model.stripeId = customer.id;
  * });
  * ```
  *
@@ -68,7 +68,7 @@ export interface HookContext<M extends Model = any> {
   /**
    * Register a compensating action for this operation. Runs in LIFO order if
    * any later before-hook, the DB write, or an after-hook throws. Use this
-   * to roll back external side effects (Clerk users, S3 uploads, Stripe
+   * to roll back external side effects (S3 uploads, Stripe
    * subscriptions, Slack messages, etc.) when a subsequent step fails.
    *
    * Errors from cleanups are logged but never replace the original error.

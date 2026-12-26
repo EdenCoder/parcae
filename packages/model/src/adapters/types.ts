@@ -144,7 +144,6 @@ export interface QueryChain<T> {
   orWhereRaw(query: string, ...bindings: any[]): QueryChain<T>;
   orWhereIn(column: string, values: any[]): QueryChain<T>;
   orWhereNull(column: string): QueryChain<T>;
-  whereExists(callback: any): QueryChain<T>;
 
   /** Full-text and fuzzy search in the model's `searchFields`. */
   search(term: string): QueryChain<T>;
@@ -188,12 +187,6 @@ export interface QueryChain<T> {
    * change to a linked row, also to a field it did not pick.
    */
   expand(...fields: string[]): QueryChain<T>;
-
-  avg(column: string): QueryChain<T>;
-  min(column: string): QueryChain<T>;
-  max(column: string): QueryChain<T>;
-  increment(column: string, amount?: number): QueryChain<T>;
-  decrement(column: string, amount?: number): QueryChain<T>;
 
   find(): Promise<T[]>;
   first(): Promise<T | null>;
@@ -288,7 +281,6 @@ export const CHAINABLE_METHODS = [
   "orWhereRaw",
   "orWhereIn",
   "orWhereNull",
-  "whereExists",
   "search",
   "orderBy",
   "orderByRaw",
@@ -308,11 +300,6 @@ export const CHAINABLE_METHODS = [
   "clearSelect",
   "clearLimit",
   "from",
-  "avg",
-  "min",
-  "max",
-  "increment",
-  "decrement",
   "expand",
 ] as const;
 
