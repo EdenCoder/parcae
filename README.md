@@ -181,6 +181,8 @@ static scope = {
 
 Return `null` to deny. Return an object to inject defaults. Return a function to modify the query. These are real query builder callbacks — you can do OR clauses, subqueries, joins, whatever Knex supports.
 
+An update must leave the row inside the writer's own scope. A write that gives the row to someone else is refused with a 403, and nothing of it is kept.
+
 ### Query builder
 
 ```typescript

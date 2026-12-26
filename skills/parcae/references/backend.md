@@ -235,7 +235,7 @@ static scope = {
 };
 ```
 
-`ScopeContext` is `{ user, params, data }`. A falsy scope result (null/undefined) → 403 Forbidden.
+`ScopeContext` is `{ user, params, data }`. A falsy scope result (null/undefined) → 403 Forbidden. A PUT or PATCH that leaves the row outside its own update scope, such as one that changes the owner, → 403 and is rolled back.
 
 ### List Response Shape
 

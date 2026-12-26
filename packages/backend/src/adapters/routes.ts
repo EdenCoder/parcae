@@ -134,7 +134,10 @@ export function registerModelRoutes(
     const collection = pluralize(type);
     const path = ModelClass.path ?? `/${version}/${collection}`;
 
-    /** Finds the row under `scopeResult`, locks it, and runs `write` in the same transaction. */
+    /**
+     * Finds the row under `scopeResult`, locks it, and runs `write` in the same transaction. The
+     * written row must still be in that scope, or its writer could give it to another owner.
+     */
     const mutate = (
       req: any,
       scopeResult: any,
@@ -143,7 +146,11 @@ export function registerModelRoutes(
     ) =>
       adapter.runInTransaction(async () => {
         const row = await findByIdOrTmp(adapter, ModelClass, req.params.id, scopeResult, mutation);
-        if (row) await write(row);
+        if (!row) return null;
+        await write(row);
+        if (mutation.action === "remove") return row;
+        const kept = await adapter.query(ModelClass).select("id").where("id", row.id).where(scopeResult).first();
+        if (!kept) throw new ClientError("This change moves the row out of your scope", 403);
         return row;
       });
 
