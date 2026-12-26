@@ -1,13 +1,11 @@
 /**
  * PubSub — Redis-backed cross-process events + distributed locking.
  *
- * Optional — if REDIS_URL not set, falls back to in-process EventEmitter.
- * Extracted from Dollhouse Studio's utilities/pubsub.ts (186 lines).
+ * Optional — if REDIS_URL not set, events and locks stay in this process.
  */
 
 import Client from "ioredis";
-import AsyncLock from "async-lock";
-import { Redlock } from "@sesamecare-oss/redlock";
+import { generateId } from "@parcae/model";
 // Pure-userland EventEmitter. Using `eventemitter3` instead of Node's
 // built-in `events` module sidesteps an esbuild/tsx CJS-interop bug that
 // mangles `import { EventEmitter } from "events"` into a broken
@@ -20,16 +18,61 @@ import { log } from "../logger";
 // instance don't cross-contaminate each other's pub/sub traffic.
 const REDIS_CHANNEL = "parcae:events";
 
+// Prefix of each process's own channel, where a released lock names its next holder.
+const GRANT_CHANNEL = "parcae:lock:";
+
+/** How often a waiter asks again: a holder that died released nothing. */
+const LOCK_POLL_MS = 1000;
+
+/** Outlives the poll, so only a queue without live waiters expires. */
+const LOCK_QUEUE_TTL_MS = 10 * LOCK_POLL_MS;
+
+/**
+ * KEYS: lock, queue. ARGV: entry, ttl. 1 when the entry holds the lock, else 0
+ * and the entry has its place in the queue.
+ */
+const TAKE_LOCK = `
+local holder = redis.call('GET', KEYS[1])
+if holder == ARGV[1] then return 1 end
+if not holder then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  redis.call('LREM', KEYS[2], 1, ARGV[1])
+  return 1
+end
+if not redis.call('LPOS', KEYS[2], ARGV[1]) then
+  redis.call('RPUSH', KEYS[2], ARGV[1])
+end
+redis.call('PEXPIRE', KEYS[2], ${LOCK_QUEUE_TTL_MS})
+return 0`;
+
+/**
+ * KEYS: lock, queue. ARGV: entry, waiting or holding. The lock passes to the
+ * first entry whose process still listens; PUBLISH counts its listeners.
+ */
+const FREE_LOCK = `
+redis.call('LREM', KEYS[2], 1, ARGV[1])
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return end
+while true do
+  local next = redis.call('LPOP', KEYS[2])
+  if not next then return redis.call('DEL', KEYS[1]) end
+  local process, ttl = string.match(next, '^([^:]+):(%d+):')
+  if redis.call('PUBLISH', '${GRANT_CHANNEL}' .. process, next) > 0 then
+    return redis.call('SET', KEYS[1], next, 'PX', ttl)
+  end
+end`;
+
 export interface PubSubConfig {
   /** Redis URL. If not provided, falls back to in-process events only. */
   url?: string;
 }
 
 export class PubSub {
-  private __lock = new AsyncLock();
+  private readonly __id = generateId();
   private __events = new EventEmitter();
-  private redlock: Redlock | null = null;
-  private redisLock: Client | null = null;
+  /** Wakes each entry waiting here for a lock. */
+  private __grants = new Map<string, () => void>();
+  /** Without Redis: the entries of each lock, its holder first. */
+  private __queues = new Map<string, string[]>();
   private redisRead: Client | null = null;
   private redisWrite: Client | null = null;
 
@@ -48,12 +91,10 @@ export class PubSub {
     log.info(`PubSub connecting to Redis (TLS=${isTLS})...`);
     const t0 = Date.now();
 
-    this.redisLock = new Client(url, opts);
     this.redisRead = new Client(url, opts);
     this.redisWrite = new Client(url, opts);
 
     for (const [name, client] of [
-      ["lock", this.redisLock],
       ["read", this.redisRead],
       ["write", this.redisWrite],
     ] as const) {
@@ -68,18 +109,15 @@ export class PubSub {
       );
     }
 
-    this.redlock = new Redlock([this.redisLock], {
-      retryCount: 25,
-      retryDelay: 300,
-      driftFactor: 0.01,
-      retryJitter: 200,
-    });
-
     log.info("PubSub subscribing to events channel...");
-    await this.redisRead.subscribe(REDIS_CHANNEL);
+    await this.redisRead.subscribe(REDIS_CHANNEL, GRANT_CHANNEL + this.__id);
     log.info(`PubSub subscribed (${Date.now() - t0}ms)`);
 
-    this.redisRead.on("message", (_channel: string, message: string) => {
+    this.redisRead.on("message", (channel: string, message: string) => {
+      if (channel !== REDIS_CHANNEL) {
+        this.__grants.get(message)?.();
+        return;
+      }
       try {
         const parsed = JSON.parse(message);
         this.__events.emit(parsed[0], ...parsed.slice(1));
@@ -111,80 +149,62 @@ export class PubSub {
 
   // ── Distributed Lock ─────────────────────────────────────────────────
 
+  /**
+   * Waits its turn for `key`, at most `timeout` ms, and holds it until the
+   * returned release, or for `timeout` ms in Redis. Turns are first come,
+   * first served across every process.
+   */
   async lock(
     key: string,
     timeout = 5000,
   ): Promise<() => Promise<void>> {
-    const MAX_RETRIES = 10;
+    // The entry carries what FREE_LOCK needs to hand the lock over.
+    const entry = `${this.__id}:${timeout}:${generateId()}`;
+    const deadline = Date.now() + timeout;
+    let wake!: () => void;
+    const granted = new Promise<true>((resolve) => (wake = () => resolve(true)));
+    this.__grants.set(entry, wake);
 
-    // In-process fallback — local lock only.
-    //
-    // AsyncLock.acquire(key, executor, { timeout }) returns a Promise
-    // that *rejects* if the queue-wait timer fires before the executor
-    // runs. If we discard that promise (as the original code did), the
-    // rejection becomes an unhandled rejection and — under Node's
-    // default `--unhandled-rejections=throw` — kills the process. We
-    // pipe the rejection into the outer Promise's `reject` so the
-    // caller's `await lock(...)` throws cleanly and can be caught.
-    if (!this.redlock) {
-      return new Promise<() => Promise<void>>((resolve, reject) => {
-        this.__lock
-          .acquire(
-            key,
-            () =>
-              new Promise<void>((sub) => {
-                resolve(async () => sub());
-              }),
-            { timeout },
-          )
-          .catch(reject);
-      });
-    }
-
-    // Redlock path with iterative retry.
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      let redLock: Awaited<ReturnType<NonNullable<typeof this.redlock>["acquire"]>>;
-      try {
-        redLock = await this.redlock.acquire([key], timeout);
-      } catch {
-        if (attempt >= MAX_RETRIES) {
-          throw new Error(
-            `Failed to acquire lock for "${key}" after ${MAX_RETRIES} retries`,
-          );
-        }
-        await new Promise<void>((r) => setTimeout(r, 50));
-        continue;
+    try {
+      while (!(await this.__take(key, entry, timeout))) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(`lock "${key}" timed out in queue`);
+        const poll = new Promise<false>((resolve) => {
+          setTimeout(() => resolve(false), Math.min(left, LOCK_POLL_MS)).unref();
+        });
+        if (await Promise.race([granted, poll])) break;
       }
-
-      return new Promise<() => Promise<void>>((resolve, reject) => {
-        this.__lock
-          .acquire(
-            key,
-            () =>
-              new Promise<void>((sub) => {
-                resolve(async () => {
-                  try {
-                    await redLock.release();
-                  } catch {}
-                  sub();
-                });
-              }),
-            { timeout },
-          )
-          .catch(async (err) => {
-            // In-process queue-wait timed out while we already held the
-            // Redis lock. Release it eagerly so we don't leak the
-            // distributed lock for its full TTL.
-            try {
-              await redLock.release();
-            } catch {}
-            reject(err);
-          });
-      });
+    } catch (error) {
+      // The queue must not hand the lock to a caller that has left.
+      await this.__free(key, entry).catch(() => {});
+      throw error;
+    } finally {
+      this.__grants.delete(entry);
     }
+    return () => this.__free(key, entry).catch(() => {});
+  }
 
-    // Unreachable — the loop above always returns or throws.
-    throw new Error(`Failed to acquire lock for "${key}"`);
+  private async __take(key: string, entry: string, ttlMs: number): Promise<boolean> {
+    if (this.redisWrite) {
+      return (await this.redisWrite.eval(TAKE_LOCK, 2, key, `parcae:waiting:${key}`, entry, ttlMs)) === 1;
+    }
+    const queue = this.__queues.get(key) ?? [];
+    if (!queue.includes(entry)) queue.push(entry);
+    this.__queues.set(key, queue);
+    return queue[0] === entry;
+  }
+
+  private async __free(key: string, entry: string): Promise<void> {
+    if (this.redisWrite) {
+      await this.redisWrite.eval(FREE_LOCK, 2, key, `parcae:waiting:${key}`, entry);
+      return;
+    }
+    const queue = this.__queues.get(key) ?? [];
+    const place = queue.indexOf(entry);
+    if (place < 0) return;
+    queue.splice(place, 1);
+    if (!queue.length) this.__queues.delete(key);
+    else if (place === 0) this.__grants.get(queue[0]!)?.();
   }
 
   // ── Try-lock (non-blocking) ──────────────────────────────────────────
@@ -252,15 +272,13 @@ export class PubSub {
   async close(): Promise<void> {
     const clients = Array.from(
       new Set(
-        [this.redisLock, this.redisRead, this.redisWrite].filter(
+        [this.redisRead, this.redisWrite].filter(
           (client): client is Client => client !== null,
         ),
       ),
     );
-    this.redisLock = null;
     this.redisRead = null;
     this.redisWrite = null;
-    this.redlock = null;
     this.__events.removeAllListeners();
     this.__tryLocks.clear();
 

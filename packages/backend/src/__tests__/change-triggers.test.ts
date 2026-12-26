@@ -18,23 +18,14 @@ import {
 } from "../services/change-triggers";
 
 describe("triggerFunctionSql", () => {
-  it("creates the parcae_change_notify function with changed fields", () => {
+  it("names the row and never reads it as a whole", () => {
     const sql = triggerFunctionSql();
     expect(sql).toContain(`CREATE OR REPLACE FUNCTION ${TRIGGER_FUNCTION_NAME}`);
     expect(sql).toContain("pg_notify('parcae_change'");
     expect(sql).toContain("'table'");
     expect(sql).toContain("'op'");
-    expect(sql).toContain("'id'");
-    expect(sql).toContain("'changedFields'");
-    expect(sql).toContain("jsonb_each(to_jsonb(NEW))");
-    expect(sql).toContain("IS DISTINCT FROM");
-  });
-
-  it("handles DELETE by reading OLD.id, INSERT/UPDATE by NEW.id", () => {
-    const sql = triggerFunctionSql();
-    expect(sql).toContain("IF TG_OP = 'DELETE' THEN");
-    expect(sql).toContain("row_id := OLD.id");
-    expect(sql).toContain("row_id := NEW.id");
+    expect(sql).toContain("'id', COALESCE(NEW.id, OLD.id)");
+    expect(sql).not.toMatch(/to_jsonb?\((NEW|OLD)\)/);
   });
 });
 

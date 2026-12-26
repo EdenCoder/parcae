@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import fastJsonPatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
-import { type QueryStep, type QueryChain, dateSafeClone, orderEmissionDisabled } from "@parcae/model";
+import { type QueryStep, type QueryChain, type SchemaDefinition, dateSafeClone, orderEmissionDisabled } from "@parcae/model";
 
 import { log } from "../logger";
 import type { BackendAdapter } from "../adapters/model";
@@ -32,6 +32,16 @@ type SanitizerUser = { id: string; [key: string]: unknown } | null;
 
 /** A changed public row: null once deleted, undefined when the adapter cannot read it. */
 type ChangedRow = Record<string, unknown> | null | undefined;
+
+/** A query's own steps on one stored row. */
+interface Filter {
+  /** False only when the steps reject the row. */
+  admits: (row: Record<string, unknown>) => boolean;
+  /** The columns `admits` reads. */
+  fields: readonly string[];
+  /** The field values that can admit a row, as `leadKey` parts; `ANY_ROW` when no single field decides. */
+  leads: readonly string[];
+}
 
 /** Wire envelope sent on `query:{hash}`. */
 export interface QueryEmitEnvelope {
@@ -65,6 +75,8 @@ interface CachedQuery {
    * server-side source of truth for that ordering.
    */
   result: Map<string, Record<string, any>>;
+  /** What each row in `result` is ordered by; a row whose value moved needs a full read. */
+  places: Map<string, string>;
   /** Matching rows at the last full read; targeted membership changes adjust this count. */
   totalCount: number;
   subscribers: Set<string>;
@@ -90,9 +102,10 @@ interface CachedQuery {
     hasOpaqueOrder: boolean;
     hasStableOrder: boolean;
     orderFields: ReadonlySet<string>;
-    /** The query's own steps on one row; false only when they reject it. */
-    admits: (row: Record<string, unknown>) => boolean;
+    filter: Filter;
   };
+  /** The keys in `leads` that lead here. */
+  held: Set<string>;
   creationReconcile: Promise<void> | null;
   needsCreationReconcile: boolean;
   /** Coalescing state, lazily initialised on first onModelChange. */
@@ -116,8 +129,12 @@ interface CachedQuery {
      */
     lastRunAt: number;
     full: boolean;
-    root: Map<string, Change>;
-    expand: Map<string, { modelType: string; change: Change }>;
+    /** The changed rows to read, by id. */
+    root: Set<string>;
+    /** The changed linked rows, as `leadKey`s. */
+    linked: Set<string>;
+    /** Changes that came while a read was in flight, which may predate them. */
+    during: { modelType: string; id: string }[];
     /** Override window from `Model.realtime` or manager default. */
     debounceMs: number;
     maxWaitMs: number;
@@ -289,9 +306,14 @@ function dependencyPlan(
       for (const field of searchFields) orderFields.add(field);
     }
   }
+  const schema = query.__modelClass?.__schema ?? {};
+  const privateFields = query.__modelClass?.privateFields ?? [];
+  // A read leaves out private values, and can leave out parts of a JSON one.
+  let hasOpaqueOrder = [...orderFields].some(
+    (field) => schema[field] === "json" || privateFields.includes(field),
+  );
   const orderClause = sql.match(/\border\s+by\s+(.+?)(?:\s+limit\b|\s+offset\b|$)/i)?.[1];
   const parsedOrderFields = new Set<string>();
-  let hasOpaqueOrder = false;
   if (orderClause) {
     for (const term of orderClause.split(",")) {
       const match = term
@@ -315,7 +337,7 @@ function dependencyPlan(
     hasOpaqueOrder,
     hasStableOrder: Boolean(orderClause) && !hasOpaqueOrder && parsedOrderFields.has("id"),
     orderFields,
-    admits: filterOf(steps, query.__modelClass?.privateFields),
+    filter: filterOf(steps, schema, privateFields),
   };
 }
 
@@ -324,18 +346,32 @@ function dependencyPlan(
  * predicates reach SQL as one AND group beside the scope, so a plain
  * equality, list or null step that rejects a row rejects it for the
  * query; an `orWhere` can admit what the others reject. Steps this
- * cannot read, including private fields, are left to the scoped SQL query.
+ * cannot read, private and JSON fields among them, are left to the scoped SQL query.
  */
 function filterOf(
   steps: readonly QueryStep[] | undefined,
-  privateFields: readonly string[] = [],
-): (row: Record<string, unknown>) => boolean {
+  schema: SchemaDefinition,
+  privateFields: readonly string[],
+): Filter {
   const tests: Array<(row: Record<string, unknown>) => boolean> = [];
-  const column = (name: unknown): name is string =>
-    typeof name === "string" &&
-    name.length > 0 &&
-    !name.includes(".") &&
-    !privateFields.includes(name);
+  const fields = new Set<string>();
+  let leads: string[] | null = null;
+  // Only these read back exactly as SQL compares them.
+  const lead = (name: string, values: readonly unknown[]) => {
+    const type = name === "id" ? "string" : schema[name];
+    if (type === "string" || type === "number" || (typeof type === "object" && type.kind === "ref"))
+      leads ??= values.map((value) => `${name}=${value}`);
+  };
+  const column = (name: unknown): name is string => {
+    const readable =
+      typeof name === "string" &&
+      name.length > 0 &&
+      !name.includes(".") &&
+      schema[name] !== "json" &&
+      !privateFields.includes(name);
+    if (readable) fields.add(name);
+    return readable;
+  };
   const plain = (value: unknown): value is string | number =>
     typeof value === "string" || typeof value === "number";
   // A ref field is stored as its id; an expanded one carries it.
@@ -352,11 +388,13 @@ function filterOf(
         const found = stored(row, name);
         return found === undefined || found === null;
       });
-    else if (plain(value))
+    else if (plain(value)) {
+      lead(name, [value]);
       tests.push((row) => {
         const found = stored(row, name);
         return !plain(found) || String(found) === String(value);
       });
+    }
   };
   for (const step of steps ?? []) {
     const [name, ...rest] = step.args ?? [];
@@ -372,6 +410,7 @@ function filterOf(
         const values = rest[0];
         if (!column(name) || !Array.isArray(values) || !values.every(plain)) break;
         const allowed = new Set(values.map(String));
+        lead(name, values);
         tests.push((row) => {
           const found = stored(row, name);
           return !plain(found) || allowed.has(String(found));
@@ -385,20 +424,32 @@ function filterOf(
         if (column(name)) tests.push((row) => stored(row, name) !== null);
         break;
       default:
-        if (step.method.startsWith("orWhere")) return () => true;
+        if (step.method.startsWith("orWhere")) return { admits: () => true, fields: [], leads: [ANY_ROW] };
     }
   }
-  return (row) => tests.every((test) => test(row));
+  return {
+    admits: (row) => tests.every((test) => test(row)),
+    fields: [...fields],
+    leads: leads ?? [ANY_ROW],
+  };
 }
 
-function mergeChange(previous: Change | undefined, next: Change): Change {
-  if (!previous) return next;
-  const changedFields =
-    previous.changedFields === null || next.changedFields === null
-      ? null
-      : Array.from(new Set([...previous.changedFields, ...next.changedFields]));
-  return { ...next, changedFields };
+/** By id, the values that each row is ordered by. */
+function placesOf(models: readonly any[], orderFields: ReadonlySet<string>): Map<string, string> {
+  return new Map(
+    models.map((model) => {
+      const row = model.__data ?? model;
+      return [
+        String(model.id ?? row.id),
+        JSON.stringify([...orderFields].map((field) => row[field])),
+      ];
+    }),
+  );
 }
+
+/** A row by its id, or the rows of one field value. */
+const leadKey = (type: string, part: string): string => `${type}\0${part}`;
+const ANY_ROW = "";
 
 export function parsePositiveInteger(
   value: string | number | undefined,
@@ -530,18 +581,16 @@ export class QuerySubscriptionManager {
   private socketQueries = new Map<string, Set<string>>();
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
-  private typeIndex = new Map<string, Set<string>>();
+  private typeIndex = new Map<string, Set<CachedQuery>>();
+  /** From a changed row to the queries that show it, or that a row like it can enter. */
+  private leads = new Map<string, Set<CachedQuery>>();
+  /** The columns admission reads, by type. */
+  private admissionFields = new Map<string, Set<string>>();
+  private refreshing = new Set<CachedQuery>();
+  private reservations = new Map<string, number>();
   private changeRevisions = new Map<string, number>();
   private refreshRevision = 0;
   private admissionLoaders = new WeakMap<object, RefLoader>();
-  /**
-   * Secondary index from expanded-target-type → cached query hashes.
-   * When a `File` row changes, every cached query that expanded
-   * `file` can cheaply identify cached parents that reference that id.
-   * Field-aware projection filtering remains a follow-up.
-   */
-  private expandTargetIndex = new Map<string, Set<string>>();
-
   private emitToSocket: EmitToSocket;
   private emitToRoom: EmitToRoom | null;
   private joinRoom: JoinRoom | null;
@@ -631,6 +680,7 @@ export class QuerySubscriptionManager {
         this.socketQueries.set(socketId, socketHashes);
       }
       socketHashes.add(hash);
+      this.reservations.set(hash, (this.reservations.get(hash) ?? 0) + 1);
     }
     this.pendingSockets.set(socketId, (this.pendingSockets.get(socketId) ?? 0) + 1);
 
@@ -736,12 +786,7 @@ export class QuerySubscriptionManager {
       [...watchedTypes].map((type) => [type, this.changeRevisions.get(type) ?? 0]),
     );
     const refreshRevision = this.refreshRevision;
-    const { rows, totalCount } = await this._execQuery(opts);
-    const result = new Map<string, Record<string, any>>();
-    for (const row of rows) {
-      const clean = dateSafeClone(row);
-      result.set(clean.id, clean);
-    }
+    const { result, places, totalCount } = await this._execQuery(opts);
     const overrides = realtimeOverridesFor(query);
     const cached: CachedQuery = {
       hash,
@@ -752,12 +797,14 @@ export class QuerySubscriptionManager {
       expand,
       selection,
       result,
+      places,
       totalCount,
       subscribers: new Set(),
       emitOrder,
       dependency,
       creationReconcile: null,
       needsCreationReconcile: false,
+      held: new Set(),
       coalesce: {
         debounceTimer: null,
         maxWaitTimer: null,
@@ -765,8 +812,9 @@ export class QuerySubscriptionManager {
         needsFollowup: false,
         lastRunAt: 0,
         full: false,
-        root: new Map(),
-        expand: new Map(),
+        root: new Set(),
+        linked: new Set(),
+        during: [],
         debounceMs: overrides.debounceMs ?? this.defaultDebounceMs,
         maxWaitMs: overrides.maxWaitMs ?? this.defaultMaxWaitMs,
       },
@@ -776,15 +824,10 @@ export class QuerySubscriptionManager {
     if (!this.typeIndex.has(modelType)) {
       this.typeIndex.set(modelType, new Set());
     }
-    this.typeIndex.get(modelType)!.add(hash);
-    for (const exp of expand) {
-      let bucket = this.expandTargetIndex.get(exp.targetType);
-      if (!bucket) {
-        bucket = new Set();
-        this.expandTargetIndex.set(exp.targetType, bucket);
-      }
-      bucket.add(hash);
-    }
+    this.typeIndex.get(modelType)!.add(cached);
+    if (!this.admissionFields.has(modelType)) this.admissionFields.set(modelType, new Set(["id"]));
+    for (const field of dependency.filter.fields) this.admissionFields.get(modelType)!.add(field);
+    this._index(cached);
     cached.needsCreationReconcile =
       refreshRevision !== this.refreshRevision ||
       [...revisions].some(([type, revision]) => (this.changeRevisions.get(type) ?? 0) !== revision);
@@ -814,14 +857,14 @@ export class QuerySubscriptionManager {
 
   private _hasPendingRefresh(cached: CachedQuery): boolean {
     const c = cached.coalesce;
-    return c.full || c.root.size > 0 || c.expand.size > 0;
+    return c.full || c.root.size > 0 || c.linked.size > 0;
   }
 
   // ── Unsubscribe ────────────────────────────────────────────────────
 
   unsubscribe(socketId: string, hash: string): void {
     const hashes = this.socketQueries.get(socketId);
-    hashes?.delete(hash);
+    if (hashes?.delete(hash)) this._unreserve(hash);
     if (hashes?.size === 0) this.socketQueries.delete(socketId);
 
     const cached = this.queries.get(hash);
@@ -848,6 +891,7 @@ export class QuerySubscriptionManager {
     this.socketQueries.delete(socketId);
 
     for (const hash of hashes) {
+      this._unreserve(hash);
       const cached = this.queries.get(hash);
       if (!cached) continue;
       const wasSubscribed = cached.subscribers.delete(socketId);
@@ -859,22 +903,57 @@ export class QuerySubscriptionManager {
   }
 
   private _deleteCachedIfUnused(cached: CachedQuery): void {
-    if (cached.subscribers.size > 0 || this._hasReservation(cached.hash)) return;
+    if (cached.subscribers.size > 0 || this.reservations.has(cached.hash)) return;
     if (this.queries.get(cached.hash) !== cached) return;
     cached.generation++;
     this._teardownCoalesce(cached);
     this.queries.delete(cached.hash);
-    this.typeIndex.get(cached.modelType)?.delete(cached.hash);
-    for (const exp of cached.expand) {
-      this.expandTargetIndex.get(exp.targetType)?.delete(cached.hash);
+    this.typeIndex.get(cached.modelType)?.delete(cached);
+    this._release(cached);
+  }
+
+  private _unreserve(hash: string): void {
+    const left = (this.reservations.get(hash) ?? 1) - 1;
+    if (left > 0) this.reservations.set(hash, left);
+    else this.reservations.delete(hash);
+  }
+
+  private _lead(cached: CachedQuery, type: string, part: string): void {
+    const key = leadKey(type, part);
+    cached.held.add(key);
+    const queries = this.leads.get(key);
+    if (queries) queries.add(cached);
+    else this.leads.set(key, new Set([cached]));
+  }
+
+  /** Lead changes of `rows`, and of the rows they link to, to this query. */
+  private _hold(cached: CachedQuery, rows: Iterable<Record<string, any>>): void {
+    for (const row of rows) {
+      this._lead(cached, cached.modelType, row.id);
+      for (const { targetType, refField } of cached.expand) {
+        const id = getWireRefId(row, refField);
+        if (id) this._lead(cached, targetType, id);
+      }
     }
   }
 
-  private _hasReservation(hash: string): boolean {
-    for (const hashes of this.socketQueries.values()) {
-      if (hashes.has(hash)) return true;
+  private _release(cached: CachedQuery): void {
+    for (const key of cached.held) {
+      const queries = this.leads.get(key);
+      queries?.delete(cached);
+      if (queries?.size === 0) this.leads.delete(key);
     }
-    return false;
+    cached.held.clear();
+  }
+
+  /** Lead changes to this query as its result stands. */
+  private _index(cached: CachedQuery): void {
+    this._release(cached);
+    this._hold(cached, cached.result.values());
+    // Any row can move the window of an offset.
+    const { filter, hasOffset } = cached.dependency;
+    for (const part of hasOffset ? [ANY_ROW] : filter.leads)
+      this._lead(cached, cached.modelType, part);
   }
 
   // ── On Model Change ────────────────────────────────────────────────
@@ -882,38 +961,28 @@ export class QuerySubscriptionManager {
   /** Route one committed Postgres row change to affected local caches. */
   onModelChange(modelType: string, change?: Change): void {
     this.changeRevisions.set(modelType, (this.changeRevisions.get(modelType) ?? 0) + 1);
-    const direct = this.typeIndex.get(modelType);
-    if (direct) {
-      const absent: CachedQuery[] = [];
-      for (const hash of direct) {
-        const cached = this.queries.get(hash);
-        if (!cached) continue;
-        if (!change || this._requiresFullReeval(cached, change)) {
-          this._scheduleFullReeval(cached);
-        } else if (cached.result.has(change.id)) {
-          this._scheduleRootRefresh(cached, change);
-        } else if (change.op !== "delete") {
-          absent.push(cached);
-        }
+    if (!change) {
+      for (const cached of this.queries.values()) {
+        const watches =
+          cached.modelType === modelType ||
+          cached.expand.some((entry) => entry.targetType === modelType);
+        if (watches) this._scheduleFullReeval(cached);
       }
-      if (change && absent.length > 0) void this._admit(modelType, change, absent);
+      return;
     }
+    for (const cached of this.refreshing) cached.coalesce.during.push({ modelType, id: change.id });
+    for (const cached of this.leads.get(leadKey(modelType, change.id)) ?? []) {
+      this._refreshHeld(cached, modelType, change.id);
+    }
+    if (this.typeIndex.get(modelType)?.size) void this._admit(modelType, change);
+  }
 
-    const viaExpand = this.expandTargetIndex.get(modelType);
-    if (!viaExpand || viaExpand.size === 0) return;
-    for (const hash of viaExpand) {
-      const cached = this.queries.get(hash);
-      if (!cached) continue;
-      if (!change) {
-        this._scheduleFullReeval(cached);
-        continue;
-      }
-      const referencesRow = cached.expand.some(
-        (exp) =>
-          exp.targetType === modelType &&
-          [...cached.result.values()].some((row) => getWireRefId(row, exp.refField) === change.id),
-      );
-      if (referencesRow) this._scheduleExpandRefresh(cached, modelType, change);
+  /** Refresh a query that shows the changed row, as its own row or as a linked one. */
+  private _refreshHeld(cached: CachedQuery, modelType: string, id: string): void {
+    if (cached.modelType === modelType && cached.result.has(id)) this._scheduleRoot(cached, id);
+    if (cached.expand.some((entry) => entry.targetType === modelType)) {
+      if (!cached.coalesce.full) cached.coalesce.linked.add(leadKey(modelType, id));
+      this._schedule(cached);
     }
   }
 
@@ -927,60 +996,57 @@ export class QuerySubscriptionManager {
 
   // ── Re-evaluation ──────────────────────────────────────────────────
 
-  private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
+  /** Whether a changed row alone cannot tell what the query holds now. */
+  private _requiresFullReeval(cached: CachedQuery): boolean {
     const { hasOffset, hasOpaqueOrder, hasStableOrder, orderFields } = cached.dependency;
     if (hasOffset || hasOpaqueOrder) return true;
+    // Every save moves it, so reading the row first would be one read more.
+    if (orderFields.has("updatedAt")) return true;
     // An unordered result its limit cuts cannot tell which rows the limit keeps.
-    if (cached.result.size !== cached.totalCount && !hasStableOrder) return true;
-    // The scoped batch decides whether a row enters or leaves.
-    if (change.op !== "update") return false;
-    if (change.changedFields === null) return true;
-    return change.changedFields.some((field) => field === "id" || orderFields.has(field));
+    return cached.result.size !== cached.totalCount && !hasStableOrder;
   }
 
   private _scheduleFullReeval(cached: CachedQuery): void {
     cached.coalesce.full = true;
     cached.coalesce.root.clear();
-    cached.coalesce.expand.clear();
+    cached.coalesce.linked.clear();
     this._schedule(cached);
   }
 
-  private _scheduleRootRefresh(cached: CachedQuery, change: Change): void {
-    const c = cached.coalesce;
-    if (!c.full) c.root.set(change.id, mergeChange(c.root.get(change.id), change));
+  /** Read a changed row of the query's own type, alone when that is enough. */
+  private _scheduleRoot(cached: CachedQuery, id: string): void {
+    if (this._requiresFullReeval(cached)) {
+      this._scheduleFullReeval(cached);
+      return;
+    }
+    if (!cached.coalesce.full) cached.coalesce.root.add(id);
     this._schedule(cached);
   }
 
   /**
-   * One read of a changed row serves every query that does not hold it.
-   * A query whose own steps turn the row away is not scheduled; a row the
-   * adapter cannot read gets the scoped read in each.
+   * One read of a changed row serves every query that does not show it. A row
+   * a query's own steps turn away cannot enter it, and only an offset can feel
+   * such a row move. A row the adapter cannot read gets the scoped read in each.
    */
-  private async _admit(
-    modelType: string,
-    change: Change,
-    absent: readonly CachedQuery[],
-  ): Promise<void> {
-    const row = await this._readRow(absent[0]!.query, modelType, change.id);
-    if (row === null) return;
-    for (const cached of absent) {
-      if (row === undefined || cached.dependency.admits(row)) {
-        this._scheduleRootRefresh(cached, change);
-      }
+  private async _admit(modelType: string, change: Change): Promise<void> {
+    const row = change.op === "delete" ? null : await this._readRow(modelType, change.id);
+    for (const cached of this._openTo(modelType, row)) {
+      if (cached.result.has(change.id)) continue;
+      const { hasOffset, filter } = cached.dependency;
+      if (hasOffset || row === undefined || (row !== null && filter.admits(row)))
+        this._scheduleRoot(cached, change.id);
     }
   }
 
-  private _scheduleExpandRefresh(cached: CachedQuery, modelType: string, change: Change): void {
-    const c = cached.coalesce;
-    if (!c.full) {
-      const key = `${modelType}\0${change.id}`;
-      const previous = c.expand.get(key);
-      c.expand.set(key, {
-        modelType,
-        change: mergeChange(previous?.change, change),
-      });
+  /** The queries that `row` can enter. */
+  private *_openTo(modelType: string, row: ChangedRow): Iterable<CachedQuery> {
+    if (row === undefined) {
+      yield* this.typeIndex.get(modelType)!;
+      return;
     }
-    this._schedule(cached);
+    yield* this.leads.get(leadKey(modelType, ANY_ROW)) ?? [];
+    for (const [field, value] of Object.entries(row ?? {}))
+      yield* this.leads.get(leadKey(modelType, `${field}=${value}`)) ?? [];
   }
 
   private _schedule(cached: CachedQuery): void {
@@ -1042,12 +1108,13 @@ export class QuerySubscriptionManager {
     c.lastRunAt = Date.now();
 
     const full = c.full;
-    const root = [...c.root.values()];
-    const expand = [...c.expand.values()];
+    const root = [...c.root];
+    const linked = new Set(c.linked);
     c.full = false;
     c.root.clear();
-    c.expand.clear();
+    c.linked.clear();
     c.needsFollowup = false;
+    this.refreshing.add(cached);
     const run = (async () => {
       // Bound the parallel DB hits across the whole manager. Without
       // the semaphore, N distinct cached queries all hitting `onModelChange`
@@ -1059,14 +1126,8 @@ export class QuerySubscriptionManager {
         if (full) {
           await this._reeval(cached);
         } else {
-          if (root.length)
-            didFullReeval = await this._refreshRoots(
-              cached,
-              root.map((change) => change.id),
-            );
-          if (!didFullReeval) {
-            await this._refreshExpand(cached, expand);
-          }
+          if (root.length) didFullReeval = await this._refreshRoots(cached, root);
+          if (!didFullReeval) await this._refreshExpand(cached, linked);
         }
       } catch (err) {
         if (!full) {
@@ -1084,7 +1145,11 @@ export class QuerySubscriptionManager {
         }
       } finally {
         this.reevalSemaphore.release();
+        this.refreshing.delete(cached);
         c.inFlight = null;
+      }
+      for (const { modelType, id } of c.during.splice(0)) {
+        if (cached.held.has(leadKey(modelType, id))) this._refreshHeld(cached, modelType, id);
       }
       if (c.needsFollowup || this._hasPendingRefresh(cached)) {
         c.needsFollowup = false;
@@ -1116,7 +1181,7 @@ export class QuerySubscriptionManager {
     while (c.inFlight) await c.inFlight;
     c.full = true;
     c.root.clear();
-    c.expand.clear();
+    c.linked.clear();
     await this._runRefresh(cached);
   }
 
@@ -1134,7 +1199,7 @@ export class QuerySubscriptionManager {
     c.lastRunAt = 0;
     c.full = false;
     c.root.clear();
-    c.expand.clear();
+    c.linked.clear();
   }
 
   /** Read changed roots in one scoped query; decide membership before applying the batch. */
@@ -1151,18 +1216,14 @@ export class QuerySubscriptionManager {
       : await query.find();
     if (!this._isCurrent(cached, generation)) return false;
 
-    const found = new Set(models.map((model) => String(model.id ?? model.__data.id)));
+    const places = placesOf(models, cached.dependency.orderFields);
     const changeInSize = ids.reduce(
-      (delta, id) => delta + Number(found.has(id)) - Number(cached.result.has(id)),
+      (delta, id) => delta + Number(places.has(id)) - Number(cached.result.has(id)),
       0,
     );
     const limit = cached.dependency.limit;
     if (
-      ids.some(
-        (id) =>
-          (found.has(id) || cached.result.has(id)) &&
-          !this._placesInPlace(cached, found.has(id), cached.result.has(id)),
-      ) ||
+      ids.some((id) => !this._keepsOrder(cached, cached.places.get(id), places.get(id))) ||
       (limit !== null && cached.result.size + changeInSize > limit)
     ) {
       await this._reeval(cached);
@@ -1182,10 +1243,12 @@ export class QuerySubscriptionManager {
       if (!data) {
         if (previous) {
           cached.result.delete(id);
+          cached.places.delete(id);
           ops.push({ op: "remove", id });
         }
       } else {
         cached.result.set(id, data);
+        cached.places.set(id, places.get(id)!);
         if (!previous) ops.push({ op: "add", id, data });
         else {
           const patch = visiblePatch(fastJsonPatch.compare(previous, data));
@@ -1193,32 +1256,32 @@ export class QuerySubscriptionManager {
         }
       }
     }
+    if (ops.some((op) => op.op === "remove")) this._index(cached);
+    else this._hold(cached, updated.values());
     cached.totalCount += changeInSize;
     if (ops.length > 0) this._emit(cached, { ops });
     return false;
   }
 
   /**
-   * Whether a row that stays, leaves or enters can be placed without
-   * reading the whole query. Leaving needs only a complete result. An
+   * Whether a row whose place went from `before` to `after` leaves the
+   * others where they are. Leaving needs only a complete result. An
    * entering row also needs no order to find its place and room under
    * the limit, else the full read decides.
    */
-  private _placesInPlace(cached: CachedQuery, found: boolean, held: boolean): boolean {
-    if (found && held) return true;
+  private _keepsOrder(cached: CachedQuery, before?: string, after?: string): boolean {
+    if (before === after) return true;
+    if (before !== undefined && after !== undefined) return false;
     if (cached.result.size !== cached.totalCount) return false;
-    if (held) return true;
+    if (before !== undefined) return true;
     const { limit, hasStableOrder } = cached.dependency;
     return !hasStableOrder && (limit === null || cached.result.size < limit);
   }
 
-  /** Batch admission reads per adapter; only a scoped refresh can send the row. */
-  private async _readRow(
-    query: QueryChain<any>,
-    modelType: string,
-    id: string,
-  ): Promise<ChangedRow> {
-    const adapter = this._queryAdapter(query);
+  /** Batch admission reads; only a scoped refresh can send the row. */
+  private async _readRow(modelType: string, id: string): Promise<ChangedRow> {
+    const [first] = this.typeIndex.get(modelType)!;
+    const adapter = this._queryAdapter(first!.query);
     if (!adapter?.batchFindByType) return undefined;
     try {
       let loader = this.admissionLoaders.get(adapter);
@@ -1226,7 +1289,8 @@ export class QuerySubscriptionManager {
         loader = new RefLoader(async (type, ids) => {
           await this.reevalSemaphore.acquire();
           try {
-            return await adapter.batchFindByType(type, ids, "subscription");
+            const fields = [...this.admissionFields.get(type)!];
+            return await adapter.batchFindByType(type, ids, "subscription", fields);
           } finally {
             this.reevalSemaphore.release();
           }
@@ -1250,28 +1314,24 @@ export class QuerySubscriptionManager {
   }
 
   /** Rehydrate affected parents together so linked rows load once per target type. */
-  private async _refreshExpand(
-    cached: CachedQuery,
-    changes: readonly { modelType: string; change: Change }[],
-  ): Promise<void> {
-    if (cached.subscribers.size === 0 || changes.length === 0) return;
+  private async _refreshExpand(cached: CachedQuery, linked: ReadonlySet<string>): Promise<void> {
+    if (cached.subscribers.size === 0 || linked.size === 0) return;
     const generation = cached.generation;
-    const changed = new Set(changes.map(({ modelType, change }) => `${modelType}\0${change.id}`));
-    const types = new Set(changes.map(({ modelType }) => modelType));
-    const expand = cached.expand.filter((entry) => types.has(entry.targetType));
+    const isStale = (row: Record<string, any>, { targetType, refField }: ResolvedExpand) =>
+      linked.has(leadKey(targetType, getWireRefId(row, refField) ?? ""));
     const rows = [...cached.result.values()]
-      .filter((row) =>
-        expand.some((entry) =>
-          changed.has(`${entry.targetType}\0${getWireRefId(row, entry.refField)}`)))
-      .map((row) => dateSafeClone(row));
+      .filter((row) => cached.expand.some((entry) => isStale(row, entry)))
+      .map((row) => ({ ...row }));
+    const expand = cached.expand.filter((entry) => rows.some((row) => isStale(row, entry)));
     if (rows.length === 0) return;
 
     await this._hydrateRows(cached.query, rows, expand, cached.user);
     if (!this._isCurrent(cached, generation)) return;
     const ops: DiffOp[] = [];
-    for (const data of rows) {
-      const previous = cached.result.get(data.id);
+    for (const row of rows) {
+      const previous = cached.result.get(row.id);
       if (!previous) continue;
+      const data = dateSafeClone(row);
       const patch = visiblePatch(fastJsonPatch.compare(previous, data));
       cached.result.set(data.id, data);
       if (patch.length > 0) {
@@ -1293,14 +1353,9 @@ export class QuerySubscriptionManager {
     if (cached.subscribers.size === 0) return;
     const generation = cached.generation;
 
-    const { rows, totalCount } = await this._execQuery(cached);
+    const { result: newResult, places, totalCount } = await this._execQuery(cached);
     if (!this._isCurrent(cached, generation)) return;
     cached.totalCount = totalCount;
-    const newResult = new Map<string, Record<string, any>>();
-    for (const row of rows) {
-      const clean = dateSafeClone(row);
-      newResult.set(clean.id, clean);
-    }
 
     const ops: DiffOp[] = [];
 
@@ -1340,6 +1395,8 @@ export class QuerySubscriptionManager {
     }
 
     cached.result = newResult;
+    cached.places = places;
+    this._index(cached);
 
     if (ops.length === 0 && !includeOrder) return;
 
@@ -1370,10 +1427,9 @@ export class QuerySubscriptionManager {
     selection,
     user,
     dependency,
-  }: Pick<CachedQuery, "query" | "expand" | "selection" | "user" | "dependency">): Promise<{
-    rows: Record<string, any>[];
-    totalCount: number;
-  }> {
+  }: Pick<CachedQuery, "query" | "expand" | "selection" | "user" | "dependency">): Promise<
+    Pick<CachedQuery, "result" | "places" | "totalCount">
+  > {
     const cloned = query.clone();
     const adapter = this._queryAdapter(query);
     const models = adapter?.executeSubscriptionQuery
@@ -1389,7 +1445,11 @@ export class QuerySubscriptionManager {
         : this._count(query),
       this._hydrateRows(query, wireRows, expand, user),
     ]);
-    return { rows: wireRows, totalCount };
+    return {
+      result: new Map(wireRows.map((row) => [row.id, dateSafeClone(row)])),
+      places: placesOf(models, dependency.orderFields),
+      totalCount,
+    };
   }
 
   private async _hydrateRows(

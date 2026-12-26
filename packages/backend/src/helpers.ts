@@ -33,7 +33,9 @@ export class ClientError extends Error {
  */
 export function json(res: any, status: number, body: any): void {
   res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(body));
+  // A socket takes the object itself, which Socket.IO encodes once.
+  if (res.answer) res.answer(body);
+  else res.end(JSON.stringify(body));
 }
 
 /**

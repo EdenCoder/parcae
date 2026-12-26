@@ -66,18 +66,16 @@ describePostgres("change triggers — raw write to listener", () => {
       (c) => c.table === TABLE && c.op === "insert" && c.id === "row-1",
     );
     await pg.db(TABLE).insert({ id: "row-1", title: "first" });
-    const change = await arrival;
-    expect(change.changedFields).toEqual([]);
+    await arrival;
   });
 
-  itPostgres("delivers a raw UPDATE with its changed fields", async () => {
+  itPostgres("delivers a raw UPDATE", async () => {
     const arrival = waitForChange(
       bus,
       (c) => c.table === TABLE && c.op === "update" && c.id === "row-1",
     );
     await pg.db(TABLE).where({ id: "row-1" }).update({ title: "second" });
-    const change = await arrival;
-    expect(change.changedFields).toEqual(["title"]);
+    await arrival;
   });
 
   itPostgres("delivers a raw DELETE", async () => {

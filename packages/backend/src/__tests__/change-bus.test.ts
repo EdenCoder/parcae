@@ -187,33 +187,12 @@ describe('ChangeBus', () => {
         table: 'posts',
         op: 'update',
         id: 'p1',
-        changedFields: ['title', 'updatedAt', 'title'],
+        // Sent by the trigger function of an older release.
+        changedFields: ['title'],
       }),
     });
 
-    expect(changes).toEqual([
-      {
-        table: 'posts',
-        op: 'update',
-        id: 'p1',
-        changedFields: ['title', 'updatedAt'],
-      },
-    ]);
-    await bus.stop();
-  });
-
-  it('accepts old trigger payloads as field-unknown changes', async () => {
-    const changes: Change[] = [];
-    const bus = new ChangeBus({ url: 'postgres://unused' });
-    bus.on((change) => changes.push(change));
-    await bus.start();
-
-    pg.clients[0]!.emit('notification', {
-      channel: PARCAE_CHANNEL,
-      payload: JSON.stringify({ table: 'posts', op: 'delete', id: 'p1' }),
-    });
-
-    expect(changes[0]!.changedFields).toBeNull();
+    expect(changes).toEqual([{ table: 'posts', op: 'update', id: 'p1' }]);
     await bus.stop();
   });
 

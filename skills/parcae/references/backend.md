@@ -94,7 +94,7 @@ Server-side `ModelAdapter` implementation.
 
 ### Save
 
-New models serialize declared columns plus overflow `data` JSONB and insert via `INSERT ... ON CONFLICT`. Existing models diff the captured save payload (after before-hooks) against `__serverSnapshot`, lock the current row, then apply scalar and nested JSONB changes atomically through the same SQL builder as `patch()`. Unchanged fields are not written, so unrelated concurrent JSON paths and scalar columns survive. Positional array edits and whole-JSON replacements carry baseline tests; an incompatible concurrent structural edit returns a `409` instead of writing the wrong path. After-save hooks receive the authoritative merged row, while internal diff application does not dispatch patch hooks. PostgreSQL triggers are the only subscription notification source.
+New models serialize declared columns plus overflow `data` JSONB and insert via `INSERT ... ON CONFLICT`. Existing models diff the captured save payload (after before-hooks) against `__serverSnapshot`, then apply scalar and nested JSONB changes atomically, with the row locked first when a JSON value changes, through the same SQL builder as `patch()`. Unchanged fields are not written, so unrelated concurrent JSON paths and scalar columns survive. Positional array edits and whole-JSON replacements carry baseline tests; an incompatible concurrent structural edit returns a `409` instead of writing the wrong path. After-save hooks receive the authoritative merged row, while internal diff application does not dispatch patch hooks. PostgreSQL triggers are the only subscription notification source.
 
 ### Overflow Column
 

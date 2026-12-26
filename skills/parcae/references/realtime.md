@@ -26,12 +26,12 @@ The pieces:
 Source: `packages/backend/src/services/pubsub.ts`
 
 Redis-backed application event bus and distributed lock. Falls back to an in-process
-`eventemitter3` `EventEmitter` (and `async-lock`) when no Redis URL is configured. Realtime
+`eventemitter3` `EventEmitter` when no Redis URL is configured. Realtime
 model changes do not use this service.
 
 ### Architecture
 
-- 3 ioredis connections: `redisLock` (Redlock), `redisRead` (subscriber), `redisWrite` (publisher).
+- 2 ioredis connections: `redisRead` (subscriber), `redisWrite` (publisher and locks).
 - `emit(event, ...args)` publishes `JSON.stringify([event, ...args])` to a single `"events"`
   Redis channel; the read connection re-emits onto a local `EventEmitter`. With no Redis it
   routes straight to the local `EventEmitter`.
@@ -56,13 +56,14 @@ try {
 }
 ```
 
-- Redlock is configured with `retryCount: 25`, `retryDelay: 300`, `driftFactor: 0.01`,
-  `retryJitter: 200`. On Redis-level contention the outer `lock()` retries up to 10 times
-  with a 50ms backoff before throwing.
-- The Redis path acquires the distributed lock first, then enters an in-process `async-lock`
-  queue; if the in-process wait times out it eagerly releases the Redis lock so it isn't
-  leaked for its full TTL.
-- No-Redis path: in-process `async-lock` only.
+- `timeout` is both the longest wait and the longest hold. A wait that runs out throws
+  `lock "<key>" timed out in queue`. The hold is not renewed.
+- The lock is the Redis key itself; its waiters queue in the list `parcae:waiting:<key>`,
+  first come, first served across every process.
+- A release gives the lock to the next waiter in the same script and tells its process on
+  `parcae:lock:<process>`. It passes over a waiter whose process no longer listens.
+- Waiters also ask once a second, for a holder that died without a release.
+- Without Redis the queue is in this process, and a hold does not run out.
 
 ### Try-lock (non-blocking)
 
@@ -99,13 +100,12 @@ interface Change {
   table: string;     // DB table name == pluralize(Model.type)
   op: ChangeOp;
   id: string;
-  changedFields: string[] | null; // top-level UPDATE columns; null for legacy/unknown payloads
 }
 ```
 
-No row values travel on the channel. Subscribers query through the original scope and sanitizer,
-which keeps payloads small and preserves authorization. INSERT and DELETE carry an empty
-`changedFields` array; UPDATE computes changed top-level columns from `OLD` and `NEW`.
+No row values or column names travel on the channel. Subscribers query through the original scope
+and sanitizer, which keeps payloads small and preserves authorization, and the trigger never
+reads a row's JSON values.
 
 ### Transaction and reconnect semantics
 
@@ -176,14 +176,19 @@ Overridable via `ManagerOptions.maxSubscriptionsPerSocket` /
 
 ### On model change → coalesced targeted refresh
 
-`onModelChange(modelType, change)` routes work as follows:
+One index leads from a changed row to its queries: by row id to those that show the row or
+link to it, and by `field=value` to those whose first equality or `whereIn` a new row can
+match. Other queries of the type are not touched. `onModelChange(modelType, change)` then
+routes work as follows:
 
+- A changed row that no query shows is read once for all of them; only a query whose own
+  steps admit it goes on.
 - A safe UPDATE fetches only `change.id` through the original scoped query, on the primary.
   If the row remains in the cache, only that row is sanitized, expanded, diffed, and emitted.
-- INSERT, DELETE, unknown `changedFields`, offsets, limited queries without stable ordering,
-  opaque SQL ordering, or changes to an explicit/search order field run a full re-eval.
-- If a targeted row enters or leaves query membership, the manager falls back to a full re-eval
-  so add/remove and limit-window effects remain correct.
+- Offsets, limited queries without stable ordering, opaque SQL ordering and an order by
+  `updatedAt`, private or JSON fields always run a full re-eval.
+- A targeted row whose order values differ from those of the last read runs a full re-eval, and
+  so does one that enters or leaves where the manager cannot place it.
 - Expanded-target changes rehydrate only cached parents whose raw ref id equals `change.id`.
 - Any targeted-read failure logs a warning and falls back to a full re-eval.
 - `refreshAll()` schedules full re-evaluation of every cache after LISTEN reconnect.
@@ -274,12 +279,11 @@ Two helpers consolidate the "client `__query` steps → subscribed/hydrated resu
 the HTTP LIST handler and the socket `resync` handler share one code path:
 
 - **`prepareClientQuery({ ModelClass, scopeResult, rawSteps, modelByType, adapter })`** →
-  `{ query, countQuery, expandResolved, steps }`. Pure step manipulation: normalises raw
-  steps (array or JSON string), peels `.expand(...)` off the SQL replay, and builds a parallel
-  count chain with `limit`/`offset` stripped.
+  `{ query, expandResolved, selection, steps, denied }`. Pure step manipulation: normalises raw
+  steps (array or JSON string) and peels `.expand(...)` off the SQL replay.
 - **`runQuerySubscription({ prep, socketId, user, adapter, force? })`** →
-  `{ items, hash, totalCount }`. Runs `adapter.subscriptions.subscribe(...)` and
-  `countQuery.count()` in parallel, then hydrates request-side expansions on the returned items.
+  `{ items, hash, totalCount }` from `adapter.subscriptions.subscribe(...)`, which counts and
+  hydrates too.
 
 Consolidating these fixed a reconnect bug where `resync` served un-expanded rows
 (`.expand("file")` projections snapping to `null` on every reconnect).

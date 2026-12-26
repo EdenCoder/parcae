@@ -180,9 +180,9 @@ export async function enqueueMany(
 // ─── lock() ──────────────────────────────────────────────────────────────────
 
 /**
- * Acquire a distributed lock. Returns an unlock function.
- *
- * Uses Redis (Redlock) if available, falls back to in-process AsyncLock.
+ * Wait for a lock, at most `ttl` ms, and hold it until the returned release or
+ * for `ttl` ms. Without Redis it reaches this process only and has no `ttl`
+ * once held.
  *
  * ```typescript
  * import { lock } from "@parcae/backend";

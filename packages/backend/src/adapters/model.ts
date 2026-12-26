@@ -44,7 +44,7 @@ import type { Operation as PatchOp } from "fast-json-patch";
 import pluralize from "pluralize";
 import { ClientError } from "../helpers";
 import type { HookAction, HookTiming } from "../routing/hook";
-import { getHooksFor, hook } from "../routing/hook";
+import { getHooksFor, hook, isHooked } from "../routing/hook";
 import {
   enqueue as globalEnqueue,
   lock as globalLock,
@@ -258,6 +258,12 @@ function saveConflictTests(
   }
 
   return [...tests.values(), ...ops];
+}
+
+/** An op whose SQL depends on the JSON the row holds. Every field without a column is in one JSON column. */
+function isJsonOp(schema: SchemaDefinition, op: PatchOp): boolean {
+  const column = schema[parsePatchPath(op.path)[0]!];
+  return !column || resolveColType(column) === "json";
 }
 
 function saveDiff(
@@ -608,8 +614,9 @@ export class BackendAdapter implements ModelAdapter {
     this._searchExtensionsReady = true;
   }
 
-  private _withTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    return withTransaction({ knex: this.services.write }, fn);
+  /** One statement is atomic by itself; more than one, or a hook, needs a transaction. */
+  private _atomically<T>(isStatement: boolean, fn: () => Promise<T>): Promise<T> {
+    return withTransaction({ knex: this.services.write, isStatement }, fn);
   }
 
   // ── Search Query ────────────────────────────────────────────────────
@@ -704,11 +711,14 @@ export class BackendAdapter implements ModelAdapter {
     const operationModel = this._captureSaveModel(model, data, creating);
     const serverSnapshot = model.__serverSnapshot ?? data;
     const schema = (ModelClass.__schema as SchemaDefinition) ?? {};
-    let ops = creating ? undefined : saveDiff(schema, serverSnapshot, data).ops;
+    const hooked = isHooked(ModelClass.type, action);
+    let diff = creating ? undefined : saveDiff(schema, serverSnapshot, data);
+    const isStatement = !hooked && !diff?.ops.some((op) => isJsonOp(schema, op));
     let persistedData: Record<string, any>;
 
     try {
-      persistedData = await this._withTransaction(async () => {
+      persistedData = await this._atomically(isStatement, async () => {
+        let ops = diff?.ops;
         await this.runHooks(operationModel, action, "lock", { data: { ops }, cleanups });
         await this.runHooks(operationModel, action, "before", { data: { ops }, cleanups });
 
@@ -742,20 +752,17 @@ export class BackendAdapter implements ModelAdapter {
                   updatedAt: insertedRow.updatedAt ?? writeData.updatedAt,
                 };
         } else {
-          const diff = saveDiff(
-            schema,
-            serverSnapshot,
-            writeData,
-          );
-          ops = diff.ops;
+          // A before hook may have edited the model.
+          if (hooked) diff = saveDiff(schema, serverSnapshot, writeData);
+          ops = diff!.ops;
           persistedData = await this._patchPostgres(
             operationModel,
             ops,
             table,
-            diff.patchSchema,
+            diff!.patchSchema,
             cleanups,
             {
-              lockRow: true,
+              lockRow: ops.some((op) => isJsonOp(schema, op)),
               runHooks: false,
               testFailureStatus: 409,
             },
@@ -806,7 +813,7 @@ export class BackendAdapter implements ModelAdapter {
     const snapshots = models.map((model) => dateSafeClone(model.__data));
     const rows = models.map((model, at) => serialize(model, snapshots[at]));
     const batchSize = Math.floor(MAX_INSERT_BINDINGS / new Set(rows.flatMap(Object.keys)).size);
-    const saved = await this._withTransaction(async () => {
+    const saved = await this._atomically(rows.length <= batchSize, async () => {
       const found = new Map<string, Record<string, any>>();
       for (let at = 0; at < rows.length; at += batchSize) {
         const inserted = await this.write(tableName(modelClass))
@@ -830,7 +837,7 @@ export class BackendAdapter implements ModelAdapter {
     const cleanups: Array<() => Promise<void> | void> = [];
 
     try {
-      await this._withTransaction(async () => {
+      await this._atomically(!isHooked(ModelClass.type, "remove"), async () => {
         await this.runHooks(model, "remove", "lock", { cleanups });
         await this.runHooks(model, "remove", "before", { cleanups });
         await this.write(table).where("id", model.id).del();
@@ -887,6 +894,7 @@ export class BackendAdapter implements ModelAdapter {
     type: string,
     ids: string[],
     source: "server" | "client" | "subscription" = "server",
+    columns?: readonly string[],
   ): Promise<Map<string, any>> {
     const result = new Map<string, any>();
     if (ids.length === 0) return result;
@@ -897,7 +905,7 @@ export class BackendAdapter implements ModelAdapter {
     const uniqueIds = Array.from(new Set(ids));
     const db = source === "subscription" ? this.write : this.read;
     const rows = await db(tableName(modelClass))
-      .select(...(source === "server" ? ["*"] : publicColumns(db, modelClass)))
+      .select(...(source === "server" ? ["*"] : publicColumns(db, modelClass, columns)))
       .whereIn("id", uniqueIds);
     for (const row of rows ?? []) {
       const hydrated = hydrate(modelClass, this, row);
@@ -1693,8 +1701,7 @@ export class BackendAdapter implements ModelAdapter {
     // the enclosing UPDATE runs on the write pool. QueryChain owns the public contract.
     chain.update = async (patch: Record<string, any> | Record<string, any>[]): Promise<number> => {
       if (Array.isArray(patch) && !patch.length) return 0;
-      // The transaction prelude supplies session state required by database triggers.
-      return this._withTransaction(async () => {
+      return this._atomically(true, async () => {
         const table = tableName(modelClass);
         const schema = (modelClass.__schema as SchemaDefinition) ?? {};
         const batch = Array.isArray(patch);
@@ -1832,7 +1839,9 @@ export class BackendAdapter implements ModelAdapter {
     const cleanups: Array<() => Promise<void> | void> = [];
 
     try {
-      const persistedData = await this._withTransaction(async () => {
+      const isStatement =
+        !isHooked(ModelClass.type, "patch") && !ops.some((op) => op.op === "test");
+      const persistedData = await this._atomically(isStatement, async () => {
         await this.runHooks(model, "patch", "lock", { data: { ops }, cleanups });
         return await this._patchPostgres(model, ops, table, schema, cleanups);
       });
@@ -2267,29 +2276,15 @@ export class BackendAdapter implements ModelAdapter {
   // ── Increment/Decrement ──────────────────────────────────────────────
 
   async increment(model: any, field: string, amount = 1): Promise<void> {
-    const ModelClass = model.constructor as typeof Model;
-    const table = tableName(ModelClass as unknown as ModelConstructor);
-    await this._withTransaction(async () => {
-      await this.write(table).where("id", model.id).increment(field, amount);
-      const row = await this.write(table)
-        .where("id", model.id)
-        .select(field)
-        .first();
-      if (row) (model as any)[field] = row[field];
-    });
+    const table = tableName(model.constructor as ModelConstructor);
+    const [row] = await this._atomically<Record<string, any>[]>(true, () =>
+      this.write(table).where("id", model.id).increment(field, amount).returning(field),
+    );
+    if (row) model[field] = row[field];
   }
 
   async decrement(model: any, field: string, amount = 1): Promise<void> {
-    const ModelClass = model.constructor as typeof Model;
-    const table = tableName(ModelClass as unknown as ModelConstructor);
-    await this._withTransaction(async () => {
-      await this.write(table).where("id", model.id).decrement(field, amount);
-      const row = await this.write(table)
-        .where("id", model.id)
-        .select(field)
-        .first();
-      if (row) (model as any)[field] = row[field];
-    });
+    await this.increment(model, field, -amount);
   }
 
   /**
@@ -2318,7 +2313,7 @@ export class BackendAdapter implements ModelAdapter {
   ): Promise<void> {
     if (amount === 0 || ids.length === 0) return;
     const table = tableName(modelClass);
-    await this._withTransaction(async () => {
+    await this._atomically(true, async () => {
       await this.write(table).whereIn("id", ids).increment(field, amount);
     });
   }
@@ -2332,7 +2327,7 @@ export class BackendAdapter implements ModelAdapter {
   async runInTransaction<T>(
     fn: (trx: any) => Promise<T>,
   ): Promise<T> {
-    return this._withTransaction(() => fn(this.write));
+    return this._atomically(false, () => fn(this.write));
   }
 
   /** Raw access to the write Knex handle. Use sparingly — prefer model

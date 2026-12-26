@@ -8,7 +8,9 @@
  *   - `op` — `"insert" | "update" | "delete"`
  *   - `id` — primary key (always present, NEW.id on insert/update,
  *            OLD.id on delete)
- *   - `changedFields` — top-level columns whose values changed on UPDATE
+ *
+ * It never reads the row as a whole, which would decompress every JSON value
+ * in it on each write.
  *
  * Triggers are installed during schema setup and verified before a server
  * starts listening. `CREATE OR REPLACE` keeps schema installation idempotent
@@ -39,40 +41,14 @@ export const TRIGGER_FUNCTION_VERSION = "parcae_change_notify:v2";
 export function triggerFunctionSql(): string {
   return `
 CREATE OR REPLACE FUNCTION ${TRIGGER_FUNCTION_NAME}() RETURNS trigger AS $$
-DECLARE
-  payload json;
-  row_id text;
-  changed_fields json;
 BEGIN
   -- ${TRIGGER_FUNCTION_VERSION}
-  IF TG_OP = 'DELETE' THEN
-    row_id := OLD.id;
-  ELSE
-    row_id := NEW.id;
-  END IF;
-  IF TG_OP = 'UPDATE' THEN
-    SELECT COALESCE(json_agg(field), '[]'::json)
-      INTO changed_fields
-      FROM (
-        SELECT next.key AS field
-          FROM jsonb_each(to_jsonb(NEW)) AS next
-         WHERE next.value IS DISTINCT FROM (to_jsonb(OLD) -> next.key)
-      ) AS changed;
-  ELSE
-    changed_fields := '[]'::json;
-  END IF;
-  payload := json_build_object(
+  PERFORM pg_notify('${PARCAE_CHANGE_CHANNEL}', json_build_object(
     'table', TG_TABLE_NAME,
     'op', lower(TG_OP),
-    'id', row_id,
-    'changedFields', changed_fields
-  );
-  PERFORM pg_notify('${PARCAE_CHANGE_CHANNEL}', payload::text);
-  IF TG_OP = 'DELETE' THEN
-    RETURN OLD;
-  ELSE
-    RETURN NEW;
-  END IF;
+    'id', COALESCE(NEW.id, OLD.id)
+  )::text);
+  RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
   `.trim();

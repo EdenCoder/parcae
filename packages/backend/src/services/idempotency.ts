@@ -50,7 +50,8 @@ export function createIdempotencyMiddleware(
       return;
     }
 
-    // Every answer, the socket's catch path included, leaves through `res.end`.
+    // Every answer, the socket's catch path included, leaves through `res.end` as text.
+    res.answer = undefined;
     const end = res.end;
     res.end = function (body?: unknown, ...rest: unknown[]) {
       res.end = end;

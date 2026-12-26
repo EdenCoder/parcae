@@ -7,6 +7,7 @@ import {
   getActiveTransactionFrame,
   runAfterCommitIfActive,
   runAfterRollbackIfActive,
+  setTransactionPrelude,
   withTransaction,
 } from '../services/transactionContext';
 
@@ -62,19 +63,13 @@ function makeAdapterKnex(failCommit = false) {
           const row = rows.get(ids[0]!);
           return row && selected ? { [selected]: row[selected] } : row;
         },
-        async increment(field: string, amount: number) {
+        increment(field: string, amount: number) {
           writes.push(label);
-          for (const id of ids) {
-            const row = rows.get(id);
-            if (row) row[field] = Number(row[field] ?? 0) + amount;
-          }
-        },
-        async decrement(field: string, amount: number) {
-          writes.push(label);
-          for (const id of ids) {
-            const row = rows.get(id);
-            if (row) row[field] = Number(row[field] ?? 0) - amount;
-          }
+          const changed = ids.flatMap((id) => rows.get(id) ?? []);
+          for (const row of changed) row[field] = Number(row[field] ?? 0) + amount;
+          return Object.assign(Promise.resolve(changed.length), {
+            returning: async () => changed,
+          });
         },
       };
       return query;
@@ -275,25 +270,41 @@ describe('withTransaction', () => {
     expect(db.committed.has('hook-rollback')).toBe(false);
   });
 
-  it('runs counter writes inside transactions', async () => {
+  it('writes a counter in one statement, inside the transaction of its caller', async () => {
     const db = makeAdapterKnex();
     db.committed.set('one', { id: 'one', count: 5 });
     db.committed.set('two', { id: 'two', count: 7 });
     const adapter = new BackendAdapter({ read: db.knex, write: db.knex });
-    const model = {
-      constructor: AdapterModel,
-      id: 'one',
-      __data: { id: 'one', count: 5 },
-      count: 5,
-    };
+    const model = { constructor: AdapterModel, id: 'one', count: 5 };
 
     await adapter.increment(model, 'count', 2);
     await adapter.decrement(model, 'count', 1);
     await adapter.incrementMany(AdapterModel, ['one', 'two'], 'count', 3);
-
     expect(model.count).toBe(6);
     expect(db.committed.get('one')?.count).toBe(9);
     expect(db.committed.get('two')?.count).toBe(10);
-    expect(db.writes).toEqual(['trx', 'trx', 'trx']);
+
+    await expect(
+      adapter.runInTransaction(async () => {
+        await adapter.increment(model, 'count', 100);
+        throw new Error('abort');
+      }),
+    ).rejects.toThrow('abort');
+    expect(db.committed.get('one')?.count).toBe(9);
+    expect(db.writes).toEqual(['root', 'root', 'root', 'trx']);
+  });
+
+  it('opens a transaction for one statement when a prelude must run in it', async () => {
+    const db = makeAdapterKnex();
+    db.committed.set('one', { id: 'one', count: 5 });
+    const adapter = new BackendAdapter({ read: db.knex, write: db.knex });
+    setTransactionPrelude(async () => {});
+    try {
+      await adapter.incrementMany(AdapterModel, ['one'], 'count', 1);
+    } finally {
+      setTransactionPrelude(null);
+    }
+    expect(db.committed.get('one')?.count).toBe(6);
+    expect(db.writes).toEqual(['trx']);
   });
 });

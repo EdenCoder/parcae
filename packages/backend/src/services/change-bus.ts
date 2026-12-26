@@ -51,8 +51,6 @@ export interface Change {
   table: string;
   op: ChangeOp;
   id: string;
-  /** Null means the publisher predates field-aware notifications. */
-  changedFields: string[] | null;
 }
 
 export type ChangeListener = (change: Change) => void;
@@ -438,21 +436,7 @@ export class ChangeBus {
       ) {
         return null;
       }
-      const changedFields = Array.isArray(parsed.changedFields)
-        ? Array.from(
-            new Set(
-              parsed.changedFields.filter(
-                (field): field is string => typeof field === 'string',
-              ),
-            ),
-          )
-        : null;
-      return {
-        table: parsed.table,
-        op: parsed.op,
-        id: parsed.id,
-        changedFields,
-      };
+      return { table: parsed.table, op: parsed.op, id: parsed.id };
     } catch {
       return null;
     }

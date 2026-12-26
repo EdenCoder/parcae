@@ -29,8 +29,6 @@
   },
   "dependencies": {
     "@parcae/model": "workspace:*",
-    "@sesamecare-oss/redlock": "^1.4.0",
-    "async-lock": "^1.5.0",
     "body-parser": "^2.4.0",
     "bullmq": "5.81.6",
     "compress-json": "^3.4.0",
@@ -40,7 +38,6 @@
     "fast-json-patch": "^3.2.0",
     "ioredis": "^5.11.1",
     "knex": "^3.3.0",
-    "pako": "^2.1.0",
     "pg": "^8.23.1",
     "pluralize": "^8.0.0",
     "polka": "^0.5.2",
@@ -49,13 +46,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/async-lock": "^1.4.2",
     "@types/body-parser": "^2.2.0",
     "@types/deep-equal": "^1.0.4",
     "@types/node": "^25.9.13",
     "@types/pako": "^2.0.4",
     "@types/pg": "^8.23.1",
     "@types/pluralize": "^0.0.33",
+    "pako": "^2.1.0",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.12"

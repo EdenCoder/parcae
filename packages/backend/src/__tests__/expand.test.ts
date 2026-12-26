@@ -32,6 +32,7 @@ import {
   beforeEach,
   expect,
   it,
+  vi,
 } from "vitest";
 import { Model } from "@parcae/model";
 import { BackendAdapter } from "../adapters/model";
@@ -347,7 +348,6 @@ describePostgres("expand — subscription manager integration", () => {
       table: "files",
       op: "update",
       id: "f1",
-      changedFields: ["url"],
     });
 
     // Wait for the (debounceMs=0) re-eval cycle.
@@ -367,5 +367,34 @@ describePostgres("expand — subscription manager integration", () => {
     );
     expect(urlOp).toBeDefined();
     expect((urlOp as { value: string }).value).toBe("https://cdn/after");
+  });
+
+  it("sends each date change of a linked row, not only the first", async () => {
+    await db("files").insert({ id: "f1", data: "{}", url: "https://cdn/0", mime: "image/png", bytes: 0 });
+    await db("assets").insert({ id: "a1", data: "{}", kind: "image", file: "f1" });
+    await manager.subscribe({
+      socketId: "s1",
+      query: adapter.query(AssetM),
+      expand: validateExpandSpecs(
+        parseExpandSpecs(["file"]),
+        AssetM as any,
+        REGISTRY as Map<string, any>,
+      ),
+    });
+
+    for (const day of [1, 2]) {
+      emitted.length = 0;
+      const updatedAt = `2030-01-0${day}T00:00:00.000Z`;
+      await db("files").update({ url: `https://cdn/${day}`, updatedAt }).where({ id: "f1" });
+      manager.onModelChange("file", {
+        table: "files",
+        op: "update",
+        id: "f1",
+      });
+      await vi.waitFor(() => expect(emitted).toHaveLength(1));
+      expect(JSON.stringify(emitted[0]!.data)).toContain(
+        `{"op":"replace","path":"/file/updatedAt","value":"${updatedAt}"}`,
+      );
+    }
   });
 });

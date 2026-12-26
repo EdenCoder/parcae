@@ -1,4 +1,4 @@
-import pako from "pako";
+import { gzipSync } from "node:zlib";
 import { compress } from "compress-json";
 
 /**
@@ -35,8 +35,6 @@ export function createSocketFakeRes(
 ): any {
   // Store builds from before plain answers read only gzipped compress-json.
   const plain = socket.handshake?.query?.answers === "json";
-  // biome-ignore lint/suspicious/noExplicitAny: parsed JSON of any shape
-  let responseBody: any = null;
   return {
     statusCode: 200,
     writableEnded: false,
@@ -50,33 +48,38 @@ export function createSocketFakeRes(
       return this;
     },
     end(body?: string) {
-      if (this.writableEnded) return;
-      this.writableEnded = true;
-      // A response computed under a prior session must never reach the
-      // socket after an auth boundary; the state flip above still lets
-      // middleware short-circuit checks observe a finished response.
-      if (!isSessionCurrent()) return;
+      let answer: unknown = null;
       if (body) {
         try {
-          responseBody = JSON.parse(body);
+          answer = JSON.parse(body);
         } catch {
-          responseBody = body;
+          answer = body;
         }
       }
-      if (
-        this.statusCode >= 400 &&
-        responseBody &&
-        typeof responseBody === "object" &&
-        !Array.isArray(responseBody)
-      ) {
-        responseBody = { ...responseBody, status: this.statusCode };
-      }
-      const answer = responseBody ?? { result: null, success: true };
-      // A plain answer rides Socket.IO's own JSON, which the WebSocket compresses.
-      socket.emit(
-        requestId,
-        plain ? answer : pako.gzip(JSON.stringify(compress(answer))),
-      );
+      send(this, answer);
+    },
+    /** `end` for a body that is not text yet. */
+    answer(body: unknown) {
+      send(this, body);
     },
   };
+
+  function send(res: { statusCode: number; writableEnded: boolean }, body: unknown): void {
+    if (res.writableEnded) return;
+    res.writableEnded = true;
+    // A response computed under a prior session must never reach the
+    // socket after an auth boundary; the state flip above still lets
+    // middleware short-circuit checks observe a finished response.
+    if (!isSessionCurrent()) return;
+    const failed =
+      res.statusCode >= 400 && body && typeof body === "object" && !Array.isArray(body);
+    const answer = failed
+      ? { ...body, status: res.statusCode }
+      : (body ?? { result: null, success: true });
+    // A plain answer rides Socket.IO's own JSON, which the WebSocket compresses.
+    socket.emit(
+      requestId,
+      plain ? answer : gzipSync(JSON.stringify(compress(JSON.parse(JSON.stringify(answer))))),
+    );
+  }
 }

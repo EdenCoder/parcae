@@ -306,7 +306,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       release();
 
@@ -1036,7 +1035,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1064,7 +1062,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["status"],
       });
       await tick();
 
@@ -1081,7 +1078,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "insert",
         id: "p2",
-        changedFields: null,
       });
       await tick();
 
@@ -1106,7 +1102,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "insert",
         id: "p2",
-        changedFields: null,
       });
       await tick();
 
@@ -1127,14 +1122,13 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
       expect(tracked.calls).toEqual({ find: 1, targeted: [["p1"]] });
     });
 
-    it("fully re-evaluates updates that can change explicit ordering", async () => {
+    it("fully re-evaluates when a row moves in the order", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p1", { rank: 1 }),
         row("p2", { rank: 2 }),
@@ -1150,11 +1144,10 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["rank"],
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 2, targeted: [] });
+      expect(tracked.calls).toEqual({ find: 2, targeted: [["p1"]] });
       expect(emitted[0]!.data.order).toEqual(["p2", "p1"]);
     });
 
@@ -1171,7 +1164,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1191,7 +1183,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1221,7 +1212,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1247,7 +1237,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1264,7 +1253,6 @@ describe("QuerySubscriptionManager", () => {
         table: "projects",
         op: "update",
         id: "p1",
-        changedFields: ["name"],
       });
       await tick();
 
@@ -1328,7 +1316,6 @@ describe("QuerySubscriptionManager", () => {
         table: "files",
         op: "update",
         id: "f1",
-        changedFields: ["url"],
       });
       await tick();
 
@@ -1341,6 +1328,32 @@ describe("QuerySubscriptionManager", () => {
           patch: [{ op: "replace", path: "/file/url", value: "after" }],
         },
       ]);
+    });
+
+    it("sees a linked row change while the read that first links it is in flight", async () => {
+      const files = new Map(["f1", "f2"].map((id) => [id, { id, url: "before" }]));
+      const wrap = (item: Record<string, any>) => ({ __data: item, sanitize: () => item });
+      const change = (table: string, id: string) =>
+        manager.onModelChange(table.slice(0, -1), { table, op: "update", id });
+      const adapter = {
+        batchFindByType: async (_type: string, ids: string[]) => {
+          const found = new Map(ids.map((id) => [id, wrap(files.get(id)!)]));
+          if (ids.includes("f2") && files.get("f2")!.url === "before") {
+            files.set("f2", { id: "f2", url: "after" });
+            change("files", "f2");
+          }
+          return found;
+        },
+      };
+      const tracked = createTrackedQuerySource("asset", [row("a1", { file: "f1" })], { adapter });
+      const expand: any = [{ refField: "file", targetType: "file", projection: null }];
+      const { hash } = await manager.subscribe({ socketId: "s1", query: tracked.query, expand });
+
+      tracked.setResults([row("a1", { file: "f2" })]);
+      change("assets", "a1");
+      await tick();
+
+      expect(manager.rows("s1", hash)[0]!.file.url).toBe("after");
     });
   });
 

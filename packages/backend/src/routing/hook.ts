@@ -135,6 +135,13 @@ export function getHooksFor(
     .sort((a, b) => a.priority - b.priority);
 }
 
+/** Whether a write must wait for hooks, which run inside its transaction. */
+export function isHooked(modelType: string, action: HookAction): boolean {
+  return registeredHooks.some(
+    (hook) => hook.modelType === modelType && !hook.async && hook.actions.includes(action),
+  );
+}
+
 export function clearHooks(): void {
   registeredHooks.length = 0;
 }

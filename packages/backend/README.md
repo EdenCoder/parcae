@@ -359,7 +359,7 @@ pubsub.emit("post:updated", { id: "abc" });
 pubsub.on("post:updated", (data) => { ... });
 ```
 
-Includes distributed locking via Redlock:
+Includes locks across processes, first come, first served:
 
 ```typescript
 const unlock = await pubsub.lock("resource:key", 10000);

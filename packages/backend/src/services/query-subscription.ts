@@ -41,8 +41,6 @@ export interface PrepareClientQueryOptions {
 export interface PreparedClientQuery {
   /** SQL-replayable chain — expand steps stripped. */
   query: QueryChain<any>;
-  /** Parallel count chain — expand + limit/offset steps stripped. */
-  countQuery: QueryChain<any>;
   /** Resolved expand projections, frozen by `validateExpandSpecs`. */
   expandResolved: readonly ResolvedExpand[];
   /** What the read's `select` sends, kept on each row after `sanitize()`. */
@@ -79,15 +77,19 @@ function normaliseSteps(rawSteps: unknown): any[] {
  * hydrated without their id get a FRESH generated one per read
  * (`Model` constructor falls back to `generateId()`), so clients that
  * later target the row by id (save / remove / patch) hit phantom ids
- * the DB never stored. Selecting one extra column is always cheaper
- * than that failure mode.
+ * the DB never stored. The ordered columns come too, though never on the
+ * wire: the subscription manager tells by them that a row has moved.
  */
-function ensureIdSelected(steps: any[]): any[] {
+function ensureKeysSelected(steps: any[]): any[] {
+  const ordered = steps
+    .filter((s) => s?.method === "orderBy")
+    .map((s) => s.args?.[0])
+    .filter((field) => typeof field === "string" && !field.includes("."));
   return steps.map((s) => {
     if (s?.method !== "select") return s;
     const args = Array.isArray(s.args) ? s.args.flat() : [];
-    if (args.length === 0 || args.includes("id")) return s;
-    return { ...s, args: ["id", ...args] };
+    if (args.length === 0) return s;
+    return { ...s, args: [...new Set(["id", ...ordered, ...args])] };
   });
 }
 
@@ -107,19 +109,12 @@ export function prepareClientQuery(opts: PrepareClientQueryOptions): PreparedCli
     ModelClass,
     expandResolved.length > 0 ? stripExpandSteps(normalised) : normalised,
   );
-  const steps = ensureIdSelected(picked.steps);
+  const steps = ensureKeysSelected(picked.steps);
 
   const denied = deniedFields(ModelClass, ctx);
   const query = adapter.queryFromClient(ModelClass, scopeResult, steps, ctx);
 
-  // Parallel count query — same filters, no limit/offset — so clients
-  // can render the full result-set size, not the current page size.
-  const stepsWithoutPagination = steps.filter(
-    (s: any) => s?.method !== "limit" && s?.method !== "offset",
-  );
-  const countQuery = adapter.queryFromClient(ModelClass, scopeResult, stepsWithoutPagination, ctx);
-
-  return { query, countQuery, expandResolved, selection: picked.selection, steps, denied };
+  return { query, expandResolved, selection: picked.selection, steps, denied };
 }
 
 // ─── runQuerySubscription ────────────────────────────────────────────────────
@@ -197,9 +192,9 @@ export interface RunQueryStaticResult {
  */
 export async function runQueryStatic(opts: RunQueryStaticOptions): Promise<RunQueryStaticResult> {
   const { prep, user } = opts;
-  const { query, countQuery, expandResolved, selection } = prep;
+  const { query, expandResolved, selection } = prep;
 
-  const [rawItems, totalCount] = await Promise.all([query.find(), countQuery.count()]);
+  const [rawItems, totalCount] = await Promise.all([query.find(), query.count()]);
 
   // Sanitise to wire shape — mirrors routes.ts's `projectForWire`.
   // Models that ship a `sanitize(user)` method honour their declared

@@ -87,6 +87,8 @@ export function runAfterRollbackIfActive(
 export interface WithTransactionDeps {
   /** Knex instance to open the transaction on. Pass `adapter.write`. */
   knex: any;
+  /** `fn` runs one statement, atomic by itself: only a prelude needs a transaction around it. */
+  isStatement?: boolean;
 }
 
 /**
@@ -113,6 +115,7 @@ export async function withTransaction<T>(
   if (existing) {
     return await fn(existing.trx);
   }
+  if (deps.isStatement && !transactionPrelude) return await fn(deps.knex);
 
   const transaction: { frame: TransactionFrame | null } = { frame: null };
   let result: T;
