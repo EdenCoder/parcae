@@ -79,6 +79,8 @@ export interface BetterAuthConfig {
       verify?: (data: { hash: string; password: string }) => Promise<boolean>;
     };
   };
+  /** Passthrough to Better Auth's `emailVerification`; no address is asked to confirm unless set. */
+  emailVerification?: BetterAuthOptions["emailVerification"];
   /** Passthrough to Better Auth's `user.deleteUser`; account deletion is off unless set. */
   deleteUser?: NonNullable<BetterAuthOptions["user"]>["deleteUser"];
   /** Passthrough to Better Auth's `databaseHooks`, run around its own user, session and account writes. */
@@ -372,6 +374,7 @@ export function betterAuth(config: BetterAuthConfig = {}): BetterAuthAdapter {
           enabled: providers.includes("email"),
           ...(config.emailAndPassword ?? {}),
         },
+        emailVerification: config.emailVerification,
 
         socialProviders:
           Object.keys(socialProviders).length > 0 ? socialProviders : undefined,
